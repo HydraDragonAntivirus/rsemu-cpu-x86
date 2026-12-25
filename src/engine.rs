@@ -1540,10 +1540,12 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
                 // The host follows the block across a page: [`close_bus`] reads
                 // the last retired instruction's last byte back through the
                 // frame of whichever block retired it.
+                if host.frame != self.at.frame {
+                    host.last_store_vpage = u64::MAX;
+                }
                 host.frame = self.at.frame;
                 host.world = self.at.world;
                 host.topology = host.exec.mem.generation();
-                host.last_store_vpage = u64::MAX;
                 Ok(Entry::Ready)
             }
             Admit::Interpret => Ok(Entry::Leave),
