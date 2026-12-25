@@ -430,17 +430,18 @@ const SMC: Smc = Smc::HostGuard;
 
 /// How many blocks one [`advance`] may chain before it hands control back.
 ///
-/// Sixteen, as on the other core, and for the same reason: what chaining buys
-/// is not the hash lookup it skips but everything around a short block that a
-/// one-block call pays in full — an `Exec`, a `Host` and its slot copy in and
-/// out, a lifter, a cache resynchronisation and a trip through
-/// `X86::run_budget`.
+/// Raised from sixteen: what chaining buys is not the hash lookup it skips but
+/// everything around a short block that a one-block call pays in full — an
+/// `Exec`, a `Host` and its slot copy in and out, a lifter, a cache
+/// resynchronisation and a trip through `X86::run_budget`. Asynchronous pin
+/// checks during pure ALU self-links remain bounded by `WINDOW` in
+/// [`Host::link_room`].
 ///
 /// x86 has no safe-point flag to delay: `X86` never held an
 /// [`ExitFlag`](rsemu_core::sched::ExitFlag) and `Device::run` still stops
 /// only at the end of its budget, so unlike on the RISC-V core this bound
 /// costs nothing that was previously bounded more tightly.
-const CHAIN: usize = 16;
+const CHAIN: usize = 4096;
 
 /// How many blocks this core's cache holds before it evicts.
 ///
