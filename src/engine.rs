@@ -2381,8 +2381,11 @@ impl FastMem for Host<'_, '_> {
     /// already happened on a machine with one master.
     fn note_fast_load(&mut self) {
         let clocks = self.exec.variant().bus_clocks();
-        self.tick(u64::from(clocks));
-        self.exec.publish_position();
+        self.used = self.used.wrapping_add(u64::from(clocks));
+        if self.exec.position.is_some() {
+            self.sync();
+            self.exec.publish_position();
+        }
         self.cur_access = 1;
         self.bus_locked = false;
         if self.pins() {
@@ -2422,13 +2425,11 @@ impl FastMem for Host<'_, '_> {
     /// losing the dirty page silently would hide it.
     fn note_fast_store(&mut self, addr: u64, bytes: u64) {
         let clocks = self.exec.variant().bus_clocks();
-        self.tick(u64::from(clocks));
-        // And the live position, for the whole of the reason
-        // [`FastMem::note_fast_load`] gives: a lazily-advanced device's own
-        // event is delivered by a publication and by nothing else, so a block
-        // that only ever stores inline stands still as far as every timer on
-        // the machine is concerned.
-        self.exec.publish_position();
+        self.used = self.used.wrapping_add(u64::from(clocks));
+        if self.exec.position.is_some() {
+            self.sync();
+            self.exec.publish_position();
+        }
         self.cur_access = 1;
         self.bus_locked = false;
         let phys = self
@@ -2442,12 +2443,11 @@ impl FastMem for Host<'_, '_> {
             return;
         };
         self.exec.mem.monitor().note_store(phys, bytes);
-        self.exec.note_write(phys);
-        self.note_writes();
-        // The pin the publication above can have raised, carried to this
-        // block's next guest instruction boundary exactly as [`IrHost::store`]
-        // carries it. `note_writes` may already have handed back for a store
-        // into this block's own page; asking again is one compare.
+        let page = phys & !PAGE_MASK;
+        self.dirty.note(page, 1);
+        if page == self.frame {
+            self.hand_back();
+        }
         if self.pins() {
             self.hand_back();
         }
