@@ -1543,6 +1543,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
                 host.frame = self.at.frame;
                 host.world = self.at.world;
                 host.topology = host.exec.mem.generation();
+                host.last_store_vpage = u64::MAX;
                 Ok(Entry::Ready)
             }
             Admit::Interpret => Ok(Entry::Leave),
@@ -1708,6 +1709,12 @@ struct Host<'a, 'e> {
     /// cleared by every one the backend served. While it is set, a published
     /// [`OPEN_BUS`] is dropped: `Exec` has the newer byte, by construction.
     bus_locked: u64,
+    /// 1-entry cache of the last virtual page whose `RamStore` dirty bit,
+    /// `DirtyPages` log, and non-SMC status (`page != self.frame`) were settled.
+    /// `u64::MAX` means empty.
+    last_store_vpage: u64,
+    /// `st_tag` matching `last_store_vpage`.
+    last_store_tag: u64,
 }
 
 impl<'a, 'e> Host<'a, 'e> {
@@ -1745,6 +1752,8 @@ impl<'a, 'e> Host<'a, 'e> {
             // Nothing has run, so nothing has replaced what `Exec` already
             // holds.
             bus_locked: 1,
+            last_store_vpage: u64::MAX,
+            last_store_tag: 0,
         }
     }
 
@@ -2335,6 +2344,19 @@ impl FastMem for Host<'_, '_> {
         }
     }
 
+    fn fast_store_plan(&mut self) -> Option<(u64, *mut u64, *mut u64, *mut u64)> {
+        if self.exec.position.is_none() && !self.exec.mem.monitor().has_registrations() {
+            Some((
+                u64::from(self.exec.variant().bus_clocks()),
+                &raw mut self.bus_locked,
+                &raw mut self.last_store_vpage,
+                &raw mut self.last_store_tag,
+            ))
+        } else {
+            None
+        }
+    }
+
     /// One aligned load was served inline; charge for it.
     ///
     /// Everything [`IrHost::load`] would have done, minus the bytes:
@@ -2457,7 +2479,13 @@ impl FastMem for Host<'_, '_> {
         let page = phys & !PAGE_MASK;
         self.dirty.note(page, 1);
         if page == self.frame {
+            self.last_store_vpage = u64::MAX;
             self.hand_back();
+        } else if self.exec.position.is_none() && !self.exec.mem.monitor().has_registrations() {
+            if let Some(plan) = self.store_plan() {
+                self.last_store_vpage = addr & !PAGE_MASK;
+                self.last_store_tag = plan.tag;
+            }
         }
         if self.pins() {
             self.hand_back();
