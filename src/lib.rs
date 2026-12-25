@@ -4835,6 +4835,51 @@ impl X86 {
     /// sit at the same number. A byte the tables do not map reads as `None`
     /// and the decoder reports the instruction truncated, which is the honest
     /// answer for a listing that has run off the end of a page.
+    /// Byte length of the instruction at `cs:eip`, decoded without allocating
+    /// a listing. Same fetch path as [`disassemble`].
+    #[must_use]
+    pub fn instruction_len(&self, cs: u16, eip: u64) -> u32 {
+        let Some(space) = self.space() else {
+            return 0;
+        };
+        let (base, bits, legacy, sys) = {
+            let session = self.session.lock();
+            let seg = session.state.sys.seg(isa::seg::CS);
+            let legacy = !self.cfg.variant.is_32bit();
+            let base = if seg.selector == cs {
+                seg.base
+            } else {
+                u64::from(cs) << 4
+            };
+            let bits = if legacy {
+                isa::Bits::B16
+            } else if self.cfg.features.long && session.state.sys.long_mode() && seg.long() {
+                isa::Bits::B64
+            } else if seg.big() {
+                isa::Bits::B32
+            } else {
+                isa::Bits::B16
+            };
+            (base, bits, legacy, session.state.sys)
+        };
+        let map = self.cfg.variant.map();
+        let features = self.cfg.features;
+        disasm::instruction_len_as(map, bits, eip, |addr| {
+            let linear = if legacy {
+                base.wrapping_add(addr) & 0xf_ffff
+            } else if matches!(bits, isa::Bits::B64) {
+                base.wrapping_add(addr)
+            } else {
+                prot::linear32(base, addr)
+            };
+            let addr = paging::debug_translate(&sys, features, &space, linear).phys(linear)?;
+            space
+                .read(addr, Width::U8, MemAttrs::DEBUG)
+                .ok()
+                .map(|v| v as u8)
+        })
+    }
+
     #[must_use]
     pub fn disassemble(&self, cs: u16, eip: u64, count: usize) -> Vec<disasm::Disassembled> {
         let Some(space) = self.space() else {

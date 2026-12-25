@@ -868,6 +868,29 @@ pub fn disassemble_at(cs: u16, ip: u16, mut read: impl FnMut(u64) -> Option<u8>)
     }
 }
 
+/// Byte length of the single instruction at `ip`, without building a listing
+/// (no `Disassembled`, no kept-bytes copy). Same fetch semantics as
+/// [`disassemble_at_as`].
+#[must_use]
+pub fn instruction_len_as(
+    map: Gen,
+    bits: Bits,
+    ip: u64,
+    mut read: impl FnMut(u64) -> Option<u8>,
+) -> u32 {
+    let mut offset = 0u64;
+    let fields = isa::decode_stream_as(map, bits, &mut || {
+        let at = match bits {
+            Bits::B16 => (ip & !0xffff) | u64::from((ip as u16).wrapping_add(offset as u16)),
+            Bits::B32 => (ip & !0xffff_ffff) | u64::from((ip as u32).wrapping_add(offset as u32)),
+            Bits::B64 => ip.wrapping_add(offset),
+        };
+        offset = offset.wrapping_add(1);
+        read(at)
+    });
+    u32::from(fields.len)
+}
+
 /// Disassemble one instruction by reading through `read`, on a named map.
 ///
 /// `read` is given the **offset within the code segment**, not a physical
