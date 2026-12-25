@@ -1854,9 +1854,22 @@ struct Lifter<'a> {
     shape: Shape,
     smc: Smc,
     policy: Flags,
+    /// The entry `EIP`, masked to the mode's program counter width. A direct
+    /// transfer back to it closes the loop at its own entry with a
+    /// [`Opcode::GOTO_TB`] rather than unrolling the trace.
+    entry: u64,
     /// The linear page the entry `EIP` is on. No instruction outside it is
     /// ever lifted, which is what keeps every fetch charge static.
     page: u64,
+    /// Whether the block was already closed by a [`Opcode::GOTO_TB`] loop
+    /// edge, so [`Lifter::finish`] must not append another exit boundary and
+    /// terminator.
+    closed: bool,
+    /// Whether everything lifted so far can be a direct self-link: no access,
+    /// helper, fence or branch has emitted a call or a terminator ahead of the
+    /// loop edge. A loop that does not qualify keeps the old unrolling
+    /// behaviour instead of paying a block exit per pass.
+    linkable: bool,
     b: BlockBuilder,
     /// Which temporary holds each general register, where one does.
     ///
@@ -1933,7 +1946,10 @@ impl<'a> Lifter<'a> {
             shape,
             smc,
             policy,
+            entry: entry_eip & world.addr_mask(),
             page: world.linear(entry_eip) & !PAGE_MASK,
+            closed: false,
+            linkable: true,
             b: BlockBuilder::new(
                 entry_eip & world.addr_mask(),
                 key(world, shape, smc, policy),
@@ -2368,6 +2384,7 @@ impl<'a> Lifter<'a> {
     }
 
     fn mem_load(&mut self, sr: u8, addr: Temp, size: u8) -> Temp {
+        self.linkable = false;
         let flat = self.flat(sr);
         if flat && sr == seg::SS {
             self.require_stack(addr);
@@ -2383,6 +2400,7 @@ impl<'a> Lifter<'a> {
     }
 
     fn mem_store(&mut self, sr: u8, addr: Temp, value: Temp, size: u8) {
+        self.linkable = false;
         let flat = self.flat(sr);
         if flat && sr == seg::SS {
             self.require_stack(addr);
@@ -2448,6 +2466,7 @@ impl<'a> Lifter<'a> {
     /// own page is a lift-time constant, which is why [`World`] carries the
     /// segment bases and why its generation is in the key.
     fn smc_guard(&mut self, sr: u8, addr: Temp) {
+        self.linkable = false;
         let base = self.world.seg_base[sr as usize];
         let lin = if base == 0 {
             addr
@@ -2504,6 +2523,7 @@ impl<'a> Lifter<'a> {
     /// taken exactly at the branch, which is what makes leaving through it
     /// architecturally precise.
     fn side_exit(&mut self, cond: Temp, exit_when: bool, exit_eip: u64) {
+        self.linkable = false;
         let zero_bit = self.kbit(false);
         // Skip the exit when the condition says the *other* side is taken.
         let skip = if exit_when { Cond::Eq } else { Cond::Ne };
@@ -3215,6 +3235,47 @@ impl<'a> Lifter<'a> {
                     self.pc_out = Some(sel);
                     return Flow::Transfer;
                 }
+                // A conditional branch back to this block's own entry closes
+                // the loop as a direct self-link: the branch skips over the
+                // `goto_tb` on the way out, and the taken side goes back to
+                // the entry without a call. The exit path is lifted after the
+                // terminator, which is where the branch lands.
+                if target == self.entry && self.linkable {
+                    self.linkable = false;
+                    let zero_bit = self.kbit(false);
+                    let leave = self.b.emit_raw(
+                        Opcode::BRCOND,
+                        Type::I1,
+                        None,
+                        None,
+                        &[cond, zero_bit],
+                        None,
+                        Some(Cond::Eq),
+                        0,
+                    );
+                    let pc = self.konst(self.entry);
+                    let mut live = self.live_state(0);
+                    live.push((RIP, pc));
+                    self.b.insn_start(InsnStart {
+                        pc: self.entry,
+                        next_pc: self.entry,
+                        ticks: self.ticks,
+                        live,
+                    });
+                    self.b.emit_raw(
+                        Opcode::GOTO_TB,
+                        Type::I64,
+                        None,
+                        None,
+                        &[],
+                        Some(Const::Int(u128::from(self.entry))),
+                        None,
+                        0,
+                    );
+                    let after = self.b.next_index() as u32;
+                    self.b.patch_aux(leave, after);
+                    return Flow::Continue(next_eip);
+                }
                 // Static prediction, and it is what decides whether a loop
                 // unrolls: a backward branch is a back edge, so the taken side
                 // is the trace; a forward one is an `if`, so the fall-through
@@ -3236,6 +3297,31 @@ impl<'a> Lifter<'a> {
             }
             Plan::JmpRel { target } => {
                 if self.shape.merges() && self.world.linear(target) & !PAGE_MASK == self.page {
+                    if target == self.entry && self.linkable {
+                        // A direct transfer back to the entry closes the loop
+                        // with a `goto_tb` and nothing after it.
+                        let pc = self.konst(self.entry);
+                        let mut live = self.live_state(0);
+                        live.push((RIP, pc));
+                        self.b.insn_start(InsnStart {
+                            pc: self.entry,
+                            next_pc: self.entry,
+                            ticks: self.ticks,
+                            live,
+                        });
+                        self.b.emit_raw(
+                            Opcode::GOTO_TB,
+                            Type::I64,
+                            None,
+                            None,
+                            &[],
+                            Some(Const::Int(u128::from(self.entry))),
+                            None,
+                            0,
+                        );
+                        self.closed = true;
+                        return Flow::Transfer;
+                    }
                     // A direct unconditional transfer: the trace continues at
                     // the target and the jump costs nothing but its fetch.
                     return Flow::Continue(target);
@@ -3952,6 +4038,10 @@ impl<'a> Lifter<'a> {
     /// the [`EIP`] slot, which is the only thing that tells a dispatcher where
     /// to resume.
     fn finish(mut self, program_order_eip: u64) -> Block {
+        if self.closed {
+            // The block already ended in its own `goto_tb` terminator.
+            return self.b.finish();
+        }
         let pc = match self.pc_out {
             Some(t) => t,
             None => self.konst(program_order_eip),

@@ -946,6 +946,33 @@ fn a_block_given_a_whole_quantum_retires_more_than_one_instruction() {
 }
 
 #[test]
+fn a_pure_alu_loop_goes_back_to_its_own_entry_without_a_call() {
+    // Four `inc eax` and a jump back to the top: no access, no helper and no
+    // slot read outside the state the block already owns, so a host with
+    // direct self-links compiles the back edge as one. The guest state has
+    // to agree with the interpreter on every checkpoint, and the statistic
+    // says the path was really taken rather than the block merely chained.
+    const ALU_LOOP: [u8; 10] = [
+        0xff, 0xc0, // inc eax
+        0xff, 0xc0, // inc eax
+        0xff, 0xc0, // inc eax
+        0xff, 0xc0, // inc eax
+        0xeb, 0xf6, // jmp top (offset 10 to 0)
+    ];
+    let case = Case::seeded(ALU_LOOP.to_vec());
+    let jit = agree(&case, 8_000, 8);
+    let stats = jit.jit_stats().expect("statistics");
+    assert!(stats.blocks > 0, "no block ran, so nothing was compared");
+    if HOST_COMPILES {
+        assert!(
+            stats.self_linked > 0,
+            "{} blocks ran and none self-linked",
+            stats.blocks
+        );
+    }
+}
+
+#[test]
 fn a_budget_no_whole_block_fits_in_still_retires_inside_one() {
     // What adopting [`IrHost::spent`] is *for*, asserted rather than left
     // to a boot log. Two thousand ticks is less than the cold worst case

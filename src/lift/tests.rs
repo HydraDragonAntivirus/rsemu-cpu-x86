@@ -1272,15 +1272,29 @@ fn the_guard_compares_the_stores_linear_page_against_the_blocks_own() {
 
 #[test]
 fn a_backward_branch_inlines_the_taken_side_and_a_forward_one_the_fall_through() {
-    // jnz -3 after a dec: the back edge of a loop, so the taken side is the
-    // trace and the fall-through is the side exit.
-    let back = plain(&[0x49, 0x75, 0xfd]);
+    // A back edge to a target inside the trace still unrolls: the taken side
+    // is the trace and the fall-through is the side exit.
+    let back = plain(&[0x40, 0x43, 0x75, 0xfd]);
     assert!(
         back.insns > 2,
         "the loop unrolled: {} guest instructions",
         back.insns
     );
     assert!(count(&back.block, Opcode::BRCOND) > 1);
+
+    // A back edge to the block's own entry closes the loop instead: one
+    // side-exit branch, the exit boundary, and a `goto_tb` naming the entry.
+    let closing = plain(&[0x49, 0x75, 0xfd]);
+    assert_eq!(closing.insns, 2);
+    assert_eq!(count(&closing.block, Opcode::BRCOND), 1);
+    assert_eq!(count(&closing.block, Opcode::GOTO_TB), 1);
+    let goto = closing
+        .block
+        .insts()
+        .iter()
+        .find(|i| i.op == Opcode::GOTO_TB)
+        .expect("a goto_tb closes the loop");
+    assert_eq!(goto.imm.map(|k| k.bits() as u64), Some(AT));
 
     // jz +2 over two bytes: an `if`, so the fall-through is the trace.
     let forward = plain(&[0x74, 0x02, 0x40, 0x41, 0x42]);

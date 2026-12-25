@@ -508,6 +508,9 @@ pub struct Stats {
     pub compiled: u64,
     /// Of those, the ones reached by following a patched exit with no lookup.
     pub chained: u64,
+    /// Of those, the ones that went back to their own entry without a call at
+    /// all - a backend's direct self-link ([`FastMem::links`]).
+    pub self_linked: u64,
     /// Blocks translated — one per distinct `(pc, key)` that survived.
     pub translated: u64,
     /// Blocks thrown away because the guest wrote into the page they came
@@ -639,6 +642,7 @@ impl Jit {
             blocks: s.blocks,
             compiled: s.compiled,
             chained: s.chained,
+            self_linked: s.self_linked,
             translated: s.translated,
             invalidated: s.smc,
             retired: self.at.retired,
@@ -1850,6 +1854,32 @@ impl<'a, 'e> Host<'a, 'e> {
         }
     }
 
+    /// Whether entry work `admit` would refuse or leave is pending right now.
+    ///
+    /// The same checks [`admit`] makes before a block starts, read off the
+    /// state a running block cannot have changed while it stayed in its lifted
+    /// subset, plus the host breakpoint at the block's entry PC.
+    fn entry_blocked(&self) -> bool {
+        let st = &*self.exec.state;
+        if st.reset_pending
+            || st.shutdown
+            || st.halted
+            || st.wait_for_sipi
+            || st.int_shadow
+            || st.regs.eflags & (flags::TF | flags::RF) != 0
+            || st.sys.dr[7] & super::prot::dr7::ENABLES != 0
+            || st.pending_db != 0
+            || self.exec.observed()
+            || self.pins()
+        {
+            return true;
+        }
+        let pc = self.slots[RIP.0 as usize];
+        self.exec
+            .host
+            .is_some_and(|host| host.breaks_at(self.world.linear(pc)))
+    }
+
     /// One access, through whichever of the two paths its [`MemOp`] names.
     ///
     /// `value` is `Some` for a store and `None` for a load; a store answers
@@ -2225,6 +2255,51 @@ impl FastMem for Host<'_, '_> {
         Some(rsemu_jit::SlotPlan {
             base: self.slots.as_ptr(),
         })
+    }
+
+    /// The same array, for writes, less [`OPEN_BUS`].
+    ///
+    /// Every slot below [`OPEN_BUS`] is a plain cell whose write does exactly
+    /// what [`IrHost::write_slot`] does for it. [`OPEN_BUS`] is the one
+    /// exception: its write goes through to `Exec::state` (and is dropped
+    /// while [`Host::bus_locked`] holds), so the promise stops short of it and
+    /// an exit naming it falls back to the call.
+    fn slot_store_plan(&mut self) -> Option<rsemu_jit::SlotStorePlan> {
+        Some(rsemu_jit::SlotStorePlan {
+            base: self.slots.as_mut_ptr(),
+            len: OPEN_BUS.0 as usize,
+        })
+    }
+
+    /// A block on x86 is one page and every chained boundary re-runs
+    /// [`admit`], which is the entry work a self-link skips.
+    ///
+    /// [`Host::link_room`] is where the host answers for that work: it returns
+    /// zero while anything `admit` would stop on is pending, and the headroom
+    /// otherwise.
+    fn links(&self) -> bool {
+        true
+    }
+
+    /// The run's room, or zero while entry work is pending.
+    ///
+    /// A self-link block reaches the host at nothing but its exit, so a round
+    /// can change neither the system state `admit` reads nor the entry
+    /// translation nor the block's own page. What can still be pending is a
+    /// loop entry `admit` would refuse — a raised pin, a pending debug trap, a
+    /// host breakpoint — and then the block has to leave and let the frontend
+    /// take it at the boundary rather than go round again.
+    fn link_room(&mut self) -> u64 {
+        // A bounded window: a pure ALU loop reaches no host at all between
+        // links, so handing out the whole remaining budget would let a pin
+        // raised asynchronously wait out the entire run. The next ask runs
+        // `entry_blocked` again, and the chain step when the window runs out
+        // is the ordinary boundary check.
+        const WINDOW: u64 = 1 << 14;
+        if self.entry_blocked() {
+            return 0;
+        }
+        self.headroom().unwrap_or(0).min(WINDOW)
     }
 
     /// The tick and boundary cells, so a flush the host would have been handed

@@ -882,17 +882,20 @@ fn the_long_mode_corpus_agrees_when_it_is_compiled_to_host_code() {
     }
 }
 
-/// A tight loop: `dec ecx` / `jnz` back to it, entered with a small count.
+/// A tight loop: `nop; dec ecx; jnz -3` back to the `dec`, entered with a
+/// small count.
 ///
-/// Four bytes, wholly inside one page, and the shape that shows what merging
+/// Five bytes, wholly inside one page, and the shape that shows what merging
 /// buys — a trace unrolls the back edge until the instruction limit, where a
-/// basic block dispatches once per iteration.
+/// basic block dispatches once per iteration. The branch targets the `dec`
+/// rather than the entry so it stays a plain trace unroll instead of closing
+/// the loop on its own entry with a `goto_tb`.
 fn counted_loop(count: u32) -> Case {
     let program = vec![
-        // 0: dec ecx
-        0x49, // 1: jnz -3
-        0x75, 0xfd, // 3: hlt
-        0xf4,
+        0x90, // 0: nop
+        0x49, // 1: dec ecx
+        0x75, 0xfd, // 2: jnz -3 (to 1)
+        0xf4, // 4: hlt
     ];
     Case::new(program).with_reg(1, u64::from(count))
 }
