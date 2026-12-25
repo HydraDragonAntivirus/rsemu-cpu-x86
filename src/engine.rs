@@ -441,7 +441,7 @@ const SMC: Smc = Smc::HostGuard;
 /// [`ExitFlag`](rsemu_core::sched::ExitFlag) and `Device::run` still stops
 /// only at the end of its budget, so unlike on the RISC-V core this bound
 /// costs nothing that was previously bounded more tightly.
-const CHAIN: usize = 4096;
+const CHAIN: usize = 65536;
 
 /// How many blocks this core's cache holds before it evicts.
 ///
@@ -2296,7 +2296,7 @@ impl FastMem for Host<'_, '_> {
         // raised asynchronously wait out the entire run. The next ask runs
         // `entry_blocked` again, and the chain step when the window runs out
         // is the ordinary boundary check.
-        const WINDOW: u64 = 1 << 14;
+        const WINDOW: u64 = 1 << 22;
         if self.entry_blocked() {
             return 0;
         }
