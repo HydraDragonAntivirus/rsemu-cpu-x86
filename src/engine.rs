@@ -458,7 +458,7 @@ const UNLIFTED_SLOTS: usize = 65536;
 /// whole mapping so a larger buffer costs address space and nothing per
 /// compile.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -557,7 +557,7 @@ impl Jit {
     pub(super) fn new(host_code: bool) -> Jit {
         let disp = Dispatcher::with_cache(BlockCache::with_capacity(BLOCKS));
         #[cfg(any(
-            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
             all(
                 feature = "jit-arm64",
                 any(target_os = "linux", target_os = "macos"),
@@ -594,7 +594,7 @@ impl Jit {
     /// no `jit::host` backend for this target — does not ask.
     pub(super) fn wants_shadow(&self) -> bool {
         #[cfg(any(
-            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
             all(
                 feature = "jit-arm64",
                 any(target_os = "linux", target_os = "macos"),
@@ -605,7 +605,7 @@ impl Jit {
             self.disp.backend().is_some()
         }
         #[cfg(not(any(
-            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
             all(
                 feature = "jit-arm64",
                 any(target_os = "linux", target_os = "macos"),
@@ -648,7 +648,7 @@ impl Jit {
     /// What the host code generator's inlined probes served, if there is one.
     fn fast(&self) -> (u64, u64) {
         #[cfg(any(
-            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
             all(
                 feature = "jit-arm64",
                 any(target_os = "linux", target_os = "macos"),
@@ -662,7 +662,7 @@ impl Jit {
                 .map_or((0, 0), |s| (s.fast_loads, s.fast_stores))
         }
         #[cfg(not(any(
-            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
             all(
                 feature = "jit-arm64",
                 any(target_os = "linux", target_os = "macos"),

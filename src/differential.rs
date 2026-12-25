@@ -1902,7 +1902,7 @@ pub fn compare_cached(case: &Case, blocks: usize) -> Result<Verdict, Divergence>
 ///
 /// As [`compare_cached`], plus a code buffer the kernel would not give.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -1921,7 +1921,7 @@ pub fn compare_compiled(case: &Case, blocks: usize) -> Result<Verdict, Divergenc
 fn dispatcher(compiled: bool) -> Dispatcher {
     let disp = Dispatcher::with_cache(BlockCache::with_capacity(256));
     #[cfg(any(
-        all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+        all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
         all(
             feature = "jit-arm64",
             any(target_os = "linux", target_os = "macos"),
@@ -2122,7 +2122,7 @@ pub fn measure_cached(case: &Case, blocks: usize) -> Result<CachedRun, Divergenc
 ///
 /// As [`compare_compiled`].
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),

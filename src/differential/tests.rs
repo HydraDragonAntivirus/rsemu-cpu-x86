@@ -333,7 +333,7 @@ fn the_generator_produces_programs_the_frontend_actually_lifts() {
 /// emits `rotlc`, `mulu2`, `bswap`, `clz` and `ctz` at all, so this is the
 /// only harness that covers those lowerings against a real guest.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),

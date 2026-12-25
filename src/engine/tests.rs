@@ -564,7 +564,7 @@ const WORLDS: usize = 4;
 const HOST_COMPILES: bool = cfg!(any(
     all(
         feature = "jit-x86",
-        target_os = "linux",
+        any(target_os = "linux", windows),
         target_arch = "x86_64"
     ),
     all(
