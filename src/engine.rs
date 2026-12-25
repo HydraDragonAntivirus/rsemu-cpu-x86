@@ -1196,18 +1196,28 @@ pub(super) fn advance(
             return interpret(disp, bound, exec);
         }
     };
+    // Generated code advances the host's own tick cell, so whatever it
+    // charged after the last path into `Exec` has to land there now. The
+    // boundary cells are already in the shape `close_bus` asks for.
+    host.sync();
     let Host {
         slots,
         fault,
         end,
+        end_ok,
         end_access,
         cur_end,
+        cur_end_ok,
         cur_access,
         frame,
         world,
         overflowed,
         ..
     } = host;
+    let end = (end_ok != 0).then_some(end);
+    let cur_end = (cur_end_ok != 0).then_some(cur_end);
+    let end_access = end_access != 0;
+    let cur_access = cur_access != 0;
     let Lifter {
         rejected, bound, ..
     } = front;
@@ -1621,13 +1631,25 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
 /// path.
 struct Host<'a, 'e> {
     exec: &'a mut Exec<'e>,
-    /// What [`advance`] was given: the ticks this run may charge before a
-    /// block has to stop at its next guest instruction boundary.
+    /// The ticks charged so far, as the cell a flush made in the block's own
+    /// code advances ([`FastMem::tick_plan`]).
     ///
-    /// The whole of what this core owes [`IrHost::spent`]. It is a function of
-    /// ticks already charged and it is monotone, because `Exec::used` only
-    /// ever grows within one [`advance`].
-    allowance: u64,
+    /// A copy of [`Exec::used`] rather than `Exec::used` itself, because
+    /// generated code may only advance a `u64` field of the host, and the
+    /// whole of what a deferred flush saves is the call that used to make
+    /// this move. It is written back into `Exec` by [`Host::sync`] at every
+    /// path that reaches `Exec`, and once more by [`advance`] after the run.
+    used: u64,
+    /// [`Exec::used`] as of the last [`Host::sync`], so that a charge `Exec`
+    /// made on its own (every bus access it performed inside a call the host
+    /// made) can be folded into [`Host::used`] rather than lost or counted
+    /// twice.
+    exec_base: u64,
+    /// [`Host::used`] may not reach: the run's allowance in the same clocks,
+    /// compared against [`Host::used`] exactly as `Exec::room` is against
+    /// `Exec::used`. The whole of what this core owes [`IrHost::spent`] and
+    /// [`IrHost::headroom`]; `limit - used` is the headroom.
+    limit: u64,
     slots: [u64; SLOT_COUNT as usize],
     /// The x86 fault the memory path raised, kept because [`IrHost::load`] can
     /// only report a [`BusError`] and an x86 fault is a vector *and* an error
@@ -1649,13 +1671,20 @@ struct Host<'a, 'e> {
     /// for free, and the one that is easy to miss now that it does not. See
     /// [`IrHost::store`].
     topology: u64,
-    /// The last byte of the instruction whose boundary is open, and whether it
-    /// has made a data access. See [`close_bus`].
-    cur_end: Option<u64>,
-    cur_access: bool,
-    /// The same pair for the last instruction that **retired**.
-    end: Option<u64>,
-    end_access: bool,
+    /// The last byte of the instruction whose boundary is open, whether it
+    /// names one, and whether its instruction has made a data access. See
+    /// [`close_bus`].
+    ///
+    /// Three cells rather than an `Option` and a `bool` because a flush made
+    /// in a block's own code writes them ([`FastMem::tick_plan`]), and only a
+    /// `u64` field of the host may be written through an offset from it.
+    cur_end: u64,
+    cur_end_ok: u64,
+    cur_access: u64,
+    /// The same three for the last instruction that **retired**.
+    end: u64,
+    end_ok: u64,
+    end_access: u64,
     /// Whether a write overran `Exec::wrote`, so the dirty log is incomplete
     /// and [`advance`] has to throw every translation away. See [`drain`].
     overflowed: bool,
@@ -1689,19 +1718,24 @@ impl<'a, 'e> Host<'a, 'e> {
         }
         slots[EFLAGS_REST.0 as usize] = u64::from(eflags & !ARITH_MASK);
         let topology = exec.mem.generation();
+        let used = exec.used;
         Host {
             exec,
-            allowance,
+            used,
+            exec_base: used,
+            limit: allowance,
             slots,
             fault: None,
             dirty: DirtyPages::new(),
             world: at.world,
             frame: at.frame,
             topology,
-            cur_end: None,
-            cur_access: false,
-            end: None,
-            end_access: false,
+            cur_end: 0,
+            cur_end_ok: 0,
+            cur_access: 0,
+            end: 0,
+            end_ok: 0,
+            end_access: 0,
             overflowed: false,
             // Nothing has run, so nothing has replaced what `Exec` already
             // holds.
@@ -1745,7 +1779,40 @@ impl<'a, 'e> Host<'a, 'e> {
     /// gives up is the rest of the **run**, not the rest of the quantum.
     #[inline]
     fn hand_back(&mut self) {
-        self.allowance = 0;
+        self.limit = self.used;
+    }
+
+    /// Bring `Exec::used` and `State::cycles` up to [`Host::used`].
+    ///
+    /// Generated code advances [`Host::used`] in place and nothing it does
+    /// between two flushes touches `Exec`; every path from here into `Exec`
+    /// syncs first, so the two disagree by at most the ticks charged since the
+    /// last one and `Exec::settle`'s arithmetic sees the count the host does.
+    /// Wrapping throughout: both are monotone within one run and the
+    /// difference is what is being restored, never the absolute value.
+    #[inline]
+    fn sync(&mut self) {
+        // Whatever `Exec` charged on its own since the last sync belongs in
+        // the host's count as well.
+        self.used = self
+            .used
+            .wrapping_add(self.exec.used.wrapping_sub(self.exec_base));
+        self.exec_base = self.exec.used;
+        // And whatever a flush in the block's own code charged belongs in
+        // `Exec`; `State::cycles` moves with it.
+        let extra = self.used.wrapping_sub(self.exec.used);
+        if extra != 0 {
+            self.exec.used = self.used;
+            self.exec.state.cycles = self.exec.state.cycles.wrapping_add(extra);
+        }
+        self.exec_base = self.used;
+    }
+
+    /// Add `ticks` to the host's count and push the same into `Exec`.
+    #[inline]
+    fn tick(&mut self, ticks: u64) {
+        self.used = self.used.wrapping_add(ticks);
+        self.sync();
     }
 
     /// Lower this run's `allowance` to where an access moved the end of the
@@ -1759,7 +1826,8 @@ impl<'a, 'e> Host<'a, 'e> {
     /// same clocks from the same start, `Exec::used` at zero.
     #[inline]
     fn settled(&mut self) {
-        self.allowance = self.allowance.min(self.exec.room);
+        self.sync();
+        self.limit = self.limit.min(self.exec.room);
     }
 
     /// Whether the access that just returned put anything on the bus, read off
@@ -1777,7 +1845,9 @@ impl<'a, 'e> Host<'a, 'e> {
     /// nothing else in an access does.
     #[inline]
     fn spent_a_cycle(&mut self, before: u64) {
-        self.cur_access |= self.exec.used != before;
+        if self.exec.used != before {
+            self.cur_access = 1;
+        }
     }
 
     /// One access, through whichever of the two paths its [`MemOp`] names.
@@ -1924,6 +1994,7 @@ impl IrHost for Host<'_, '_> {
                 Err(self.raise(Fault::coded(VEC_SS, 0)))
             };
         }
+        self.sync();
         let before = self.exec.used;
         let done = self.linear_or_segmented(mem, addr, None);
         self.spent_a_cycle(before);
@@ -1957,6 +2028,7 @@ impl IrHost for Host<'_, '_> {
     }
 
     fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+        self.sync();
         let before = self.exec.used;
         let done = self.linear_or_segmented(mem, addr, Some(value)).map(|_| ());
         self.spent_a_cycle(before);
@@ -1992,9 +2064,10 @@ impl IrHost for Host<'_, '_> {
     }
 
     fn charge(&mut self, ticks: u64) {
-        // One call rather than a loop: `Exec::charge` takes a clock count, and
-        // the block's static column is already that count.
-        self.exec.charge(ticks as u32);
+        // One addition rather than a loop: `stretch` used to charge the two
+        // sides of a boundary through `Exec`, and both now go through the one
+        // cell a flush in the block's own code advances as well.
+        self.tick(ticks);
     }
 
     /// One load and one compare, at every guest instruction boundary but a
@@ -2015,7 +2088,7 @@ impl IrHost for Host<'_, '_> {
     /// which is where the vector is fetched and the frame pushed.
     #[inline]
     fn spent(&self) -> bool {
-        self.exec.used >= self.allowance
+        self.used >= self.limit
     }
 
     /// [`Host::spent`] as a distance.
@@ -2029,15 +2102,18 @@ impl IrHost for Host<'_, '_> {
     /// reads, is written by an access, and a stretch contains none.
     #[inline]
     fn headroom(&self) -> Option<u64> {
-        Some(self.allowance.saturating_sub(self.exec.used))
+        Some(self.limit.saturating_sub(self.used))
     }
 
     fn insn_start(&mut self, mark: &InsnStart) {
         // The instruction whose boundary was open has just finished.
         self.end = self.cur_end;
+        self.end_ok = self.cur_end_ok;
         self.end_access = self.cur_access;
-        self.cur_access = false;
-        self.cur_end = end_of(mark);
+        self.cur_access = 0;
+        let (end, ok) = end_of(mark).map_or((0, 0), |end| (end, 1));
+        self.cur_end = end;
+        self.cur_end_ok = ok;
     }
 
     /// A run of boundaries with only charges between them, as the two
@@ -2059,18 +2135,22 @@ impl IrHost for Host<'_, '_> {
     fn stretch(&mut self, stretch: &Stretch<'_>) {
         match stretch.prev {
             Some(prev) => {
-                self.end = end_of(prev);
-                self.end_access = false;
+                let (end, ok) = end_of(prev).map_or((0, 0), |end| (end, 1));
+                self.end = end;
+                self.end_ok = ok;
+                self.end_access = 0;
             }
             None => {
                 self.end = self.cur_end;
+                self.end_ok = self.cur_end_ok;
                 self.end_access = self.cur_access;
             }
         }
-        self.cur_access = false;
-        self.cur_end = end_of(stretch.last);
-        self.exec.charge(stretch.before as u32);
-        self.exec.charge(stretch.after as u32);
+        self.cur_access = 0;
+        let (end, ok) = end_of(stretch.last).map_or((0, 0), |end| (end, 1));
+        self.cur_end = end;
+        self.cur_end_ok = ok;
+        self.tick(u64::from(stretch.before) + u64::from(stretch.after));
     }
 }
 
@@ -2147,6 +2227,27 @@ impl FastMem for Host<'_, '_> {
         })
     }
 
+    /// The tick and boundary cells, so a flush the host would have been handed
+    /// whole is made in the block's own code.
+    ///
+    /// [`Host::stretch`] is what keeps the boundary bookkeeping, and with a
+    /// whole range never reaching it, the cells in
+    /// [`rsemu_jit::TickPlan`] are how the flush that replaces the call keeps
+    /// the same two ends and the same two access bits, in the same order
+    /// relative to this host's own access notes.
+    fn tick_plan(&mut self) -> Option<rsemu_jit::TickPlan> {
+        Some(rsemu_jit::TickPlan {
+            used: &raw mut self.used,
+            limit: &raw const self.limit,
+            end: &raw mut self.end,
+            end_ok: &raw mut self.end_ok,
+            end_access: &raw mut self.end_access,
+            cur_end: &raw mut self.cur_end,
+            cur_end_ok: &raw mut self.cur_end_ok,
+            cur_access: &raw mut self.cur_access,
+        })
+    }
+
     /// One aligned load was served inline; charge for it.
     ///
     /// Everything [`IrHost::load`] would have done, minus the bytes:
@@ -2204,9 +2305,9 @@ impl FastMem for Host<'_, '_> {
     /// already happened on a machine with one master.
     fn note_fast_load(&mut self) {
         let clocks = self.exec.variant().bus_clocks();
-        self.exec.charge(clocks);
+        self.tick(u64::from(clocks));
         self.exec.publish_position();
-        self.cur_access = true;
+        self.cur_access = 1;
         self.bus_locked = false;
         if self.pins() {
             self.hand_back();
@@ -2245,14 +2346,14 @@ impl FastMem for Host<'_, '_> {
     /// losing the dirty page silently would hide it.
     fn note_fast_store(&mut self, addr: u64, bytes: u64) {
         let clocks = self.exec.variant().bus_clocks();
-        self.exec.charge(clocks);
+        self.tick(u64::from(clocks));
         // And the live position, for the whole of the reason
         // [`FastMem::note_fast_load`] gives: a lazily-advanced device's own
         // event is delivered by a publication and by nothing else, so a block
         // that only ever stores inline stands still as far as every timer on
         // the machine is concerned.
         self.exec.publish_position();
-        self.cur_access = true;
+        self.cur_access = 1;
         self.bus_locked = false;
         let phys = self
             .exec
