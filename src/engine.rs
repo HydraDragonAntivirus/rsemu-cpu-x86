@@ -395,11 +395,14 @@ const FLAGS: Flags = Flags::Eager;
 
 /// How many guest instructions one block may cover.
 ///
-/// Thirty-two rather than `lift::MAX_INSNS`'s sixty-four. The budget guard
-/// that once forced sixteen is gone; what decides it now is that this number
-/// is also the safe-point latency, and the throughput curve is flat above
-/// thirty-two — see the module docs.
-const MAX_INSNS: usize = 32;
+/// Sixty-four, which is `lift::MAX_INSNS`'s own number. It was thirty-two:
+/// the budget guard that once forced sixteen is gone, and the argument for
+/// stopping at thirty-two was that the throughput curve was flat above it.
+/// Measured on this tree with the host code generator on Windows, it is not —
+/// a block's entry and exit cost ~800 host cycles, so doubling the guest
+/// instructions one covers is worth ~12% on both the nop loop and the
+/// memory-touching one (`examples/bench_jit`, `examples/bench_jit_mem`).
+const MAX_INSNS: usize = 64;
 
 /// What a store does to the block it is in.
 ///
