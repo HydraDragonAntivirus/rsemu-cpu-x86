@@ -1707,7 +1707,7 @@ struct Host<'a, 'e> {
     /// Set by every access that reaches [`IrHost::load`] or [`IrHost::store`],
     /// cleared by every one the backend served. While it is set, a published
     /// [`OPEN_BUS`] is dropped: `Exec` has the newer byte, by construction.
-    bus_locked: bool,
+    bus_locked: u64,
 }
 
 impl<'a, 'e> Host<'a, 'e> {
@@ -1744,7 +1744,7 @@ impl<'a, 'e> Host<'a, 'e> {
             overflowed: false,
             // Nothing has run, so nothing has replaced what `Exec` already
             // holds.
-            bus_locked: true,
+            bus_locked: 1,
         }
     }
 
@@ -1992,7 +1992,7 @@ impl IrHost for Host<'_, '_> {
     ///   *started* at, whose byte is one transaction older.
     fn write_slot(&mut self, slot: RegSlot, value: u128) {
         if slot == OPEN_BUS {
-            if !self.bus_locked {
+            if self.bus_locked == 0 {
                 self.exec.state.open_bus = value as u8;
             }
             return;
@@ -2029,7 +2029,7 @@ impl IrHost for Host<'_, '_> {
         let before = self.exec.used;
         let done = self.linear_or_segmented(mem, addr, None);
         self.spent_a_cycle(before);
-        self.bus_locked = true;
+        self.bus_locked = 1;
         // One of the two calls a block makes that can bring an interrupt pin
         // up, and the one that is easy to miss.
         //
@@ -2063,7 +2063,7 @@ impl IrHost for Host<'_, '_> {
         let before = self.exec.used;
         let done = self.linear_or_segmented(mem, addr, Some(value)).map(|_| ());
         self.spent_a_cycle(before);
-        self.bus_locked = true;
+        self.bus_locked = 1;
         self.note_writes();
         // The other two, and unlike the RISC-V engine this core cannot lean on
         // "a store ends the block": under [`Smc::HostGuard`] a store is an
@@ -2324,6 +2324,17 @@ impl FastMem for Host<'_, '_> {
         })
     }
 
+    fn fast_load_plan(&mut self) -> Option<(u64, *mut u64)> {
+        if self.exec.position.is_none() {
+            Some((
+                u64::from(self.exec.variant().bus_clocks()),
+                &raw mut self.bus_locked,
+            ))
+        } else {
+            None
+        }
+    }
+
     /// One aligned load was served inline; charge for it.
     ///
     /// Everything [`IrHost::load`] would have done, minus the bytes:
@@ -2387,7 +2398,7 @@ impl FastMem for Host<'_, '_> {
             self.exec.publish_position();
         }
         self.cur_access = 1;
-        self.bus_locked = false;
+        self.bus_locked = 0;
         if self.pins() {
             self.hand_back();
         }
@@ -2431,7 +2442,7 @@ impl FastMem for Host<'_, '_> {
             self.exec.publish_position();
         }
         self.cur_access = 1;
-        self.bus_locked = false;
+        self.bus_locked = 0;
         let phys = self
             .exec
             .state
