@@ -1848,6 +1848,28 @@ struct Resume {
     pc: Option<Temp>,
 }
 
+/// Which arithmetic-flag computation is waiting to be materialized.
+#[derive(Debug, Clone, Copy)]
+enum DeferredKind {
+    Add,
+    Sub,
+    Logic,
+}
+
+/// Lazily deferred arithmetic flags, the x86 lifter's analogue of QEMU's
+/// `cc_op`: the result and operands are kept, and the six flag temporaries are
+/// computed only when something reads them (a flag read, a part of a condition,
+/// a boundary's live map, or a write that would replace part of them).
+#[derive(Debug, Clone, Copy)]
+struct Deferred {
+    kind: DeferredKind,
+    a: Temp,
+    b: Temp,
+    r: Temp,
+    carry: Option<Temp>,
+    size: u8,
+}
+
 /// One translation in progress.
 struct Lifter<'a> {
     world: &'a World,
@@ -1882,6 +1904,9 @@ struct Lifter<'a> {
     r: [Option<Temp>; 16],
     /// Which temporary holds each of the six arithmetic flags.
     fl: [Option<Temp>; 6],
+    /// Arithmetic flags computed by the instruction just lowered but not yet
+    /// written into `fl` — see [`Deferred`].
+    deferred: Option<Deferred>,
     /// Which temporary holds the rest of `EFLAGS`.
     rest: Option<Temp>,
     /// The block's shared zero, and its two one-bit constants.
@@ -1956,6 +1981,7 @@ impl<'a> Lifter<'a> {
             ),
             r: [None; 16],
             fl: [None; 6],
+            deferred: None,
             rest: None,
             zero: None,
             bit0: None,
@@ -2117,7 +2143,20 @@ impl<'a> Lifter<'a> {
         self.r[(n & 15) as usize] = Some(t);
     }
 
+    /// Compute and bind every flag the pending [`Deferred`] stands for.
+    fn materialize(&mut self) {
+        let Some(d) = self.deferred.take() else {
+            return;
+        };
+        match d.kind {
+            DeferredKind::Add => self.emit_add_flags(d.a, d.b, d.carry, d.r, d.size),
+            DeferredKind::Sub => self.emit_sub_flags(d.a, d.b, d.carry, d.r, d.size),
+            DeferredKind::Logic => self.emit_logic_flags(d.r, d.size),
+        }
+    }
+
     fn read_flag(&mut self, i: usize) -> Temp {
+        self.materialize();
         match self.fl[i] {
             Some(t) => t,
             None => {
@@ -2129,6 +2168,7 @@ impl<'a> Lifter<'a> {
     }
 
     fn write_flag(&mut self, i: usize, t: Temp) {
+        self.materialize();
         self.fl[i] = Some(t);
     }
 
@@ -2220,7 +2260,8 @@ impl<'a> Lifter<'a> {
     ///
     /// `skip_flags` is the elision mask — see the module docs. It is always
     /// empty at an exit boundary, because leaving the block publishes.
-    fn live_state(&self, skip_flags: u8) -> Vec<(RegSlot, Temp)> {
+    fn live_state(&mut self, skip_flags: u8) -> Vec<(RegSlot, Temp)> {
+        self.materialize();
         let mut live = Vec::new();
         for (n, temp) in self.r.iter().enumerate() {
             if let Some(t) = temp {
@@ -2732,6 +2773,18 @@ impl<'a> Lifter<'a> {
     /// undefined and is cleared on hardware, on every one of the tens of
     /// thousands of corpus vectors `exec` measured.
     fn logic_flags(&mut self, r: Temp, size: u8) {
+        self.materialize();
+        self.deferred = Some(Deferred {
+            kind: DeferredKind::Logic,
+            a: r,
+            b: r,
+            r,
+            carry: None,
+            size,
+        });
+    }
+
+    fn emit_logic_flags(&mut self, r: Temp, size: u8) {
         let off = self.kbit(false);
         self.write_flag(F_CF, off);
         self.write_flag(F_OF, off);
@@ -2742,7 +2795,6 @@ impl<'a> Lifter<'a> {
     /// `a + b + carry` at `size` bytes, with all six flags. Returns the masked
     /// result.
     fn add(&mut self, a: Temp, b: Temp, carry: Option<Temp>, size: u8) -> Temp {
-        let bits = u32::from(size) * 8;
         let mask = mask_of(size);
         let partial = self.b.binary(Opcode::ADD, Type::I64, a, b);
         let wide = match carry {
@@ -2753,6 +2805,20 @@ impl<'a> Lifter<'a> {
             }
         };
         let r = self.mask_to(wide, mask);
+        self.materialize();
+        self.deferred = Some(Deferred {
+            kind: DeferredKind::Add,
+            a,
+            b,
+            r,
+            carry,
+            size,
+        });
+        r
+    }
+
+    fn emit_add_flags(&mut self, a: Temp, b: Temp, carry: Option<Temp>, r: Temp, size: u8) {
+        let bits = u32::from(size) * 8;
         // The carry out, as an unsigned comparison **at the operand's width**
         // rather than as the bit above it. `r < a`, or `r == a` with a carry
         // in — because the true sum is `r + CF * 2^n`, so the only way a
@@ -2782,7 +2848,6 @@ impl<'a> Lifter<'a> {
         let of = self.bit(ov, bits - 1);
         self.write_flag(F_OF, of);
         self.set_szp(r, size);
-        r
     }
 
     /// `a - b - borrow` at `size` bytes, with all six flags.
@@ -2798,6 +2863,20 @@ impl<'a> Lifter<'a> {
         };
         let diff = self.b.binary(Opcode::SUB, Type::I64, a, rhs);
         let r = self.mask_to(diff, mask);
+        self.materialize();
+        self.deferred = Some(Deferred {
+            kind: DeferredKind::Sub,
+            a,
+            b,
+            r,
+            carry: borrow,
+            size,
+        });
+        r
+    }
+
+    fn emit_sub_flags(&mut self, a: Temp, b: Temp, borrow: Option<Temp>, r: Temp, size: u8) {
+        let bits = u32::from(size) * 8;
         // The borrow out, at the operand's width and never through `rhs`.
         // `a < b + borrow` is the definition, and forming that sum is what
         // fails at sixty-four bits: an all-ones subtrahend with a borrow in
@@ -2823,7 +2902,6 @@ impl<'a> Lifter<'a> {
         let of = self.bit(ov, bits - 1);
         self.write_flag(F_OF, of);
         self.set_szp(r, size);
-        r
     }
 
     /// Evaluate one of the sixteen condition codes into a one-bit temporary.
@@ -3572,6 +3650,7 @@ impl<'a> Lifter<'a> {
         // The flag bindings as they stood before this instruction. A `CL` count
         // of zero leaves every one of them alone, and selecting between the two
         // is the only way to say so without a branch.
+        self.materialize();
         let before = self.fl;
 
         let (n, nz) = match count {
