@@ -37,9 +37,9 @@ exclude = [
 rsemu-float = { version = "0.2.4", default-features = false, optional = true }
 rsemu-core = { version = "0.2.11", default-features = false, optional = true }
 rsemu-ir = { version = "0.2", default-features = false, optional = true }
-# Our fork (`../rsemu-jit`, submodule) so the x86-64 host backend can be
-# built on Windows too; the version keeps the crates.io contract.
-rsemu-jit = { version = "0.2", path = "../rsemu-jit", default-features = false, optional = true }
+# Our fork so the x86-64 host backend can be built on Windows too;
+# the version keeps the crates.io contract.
+rsemu-jit = { version = "0.2", git = "https://github.com/HydraDragonAntivirus/rsemu-jit", branch = "master", default-features = false, optional = true }
 
 [dev-dependencies]
 rsemu-core = { version = "0.2.11", features = ["test-support"] }
