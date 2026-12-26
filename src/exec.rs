@@ -4041,6 +4041,14 @@ impl<'a> Exec<'a> {
     /// negative displacement carry into the top half instead of wrapping.
     fn ea32(&self, f: &Fields, m: isa::ModRm) -> u32 {
         let regs = &self.state.regs;
+        // `mod == 00, r/m == 101` is relative to the instruction pointer in
+        // 64-bit mode under either address size: with a `67` prefix it is
+        // `EIP + disp32`, the sum truncated to 32 bits (*Intel SDM* volume
+        // 2 §2.2.1.6, "the address-size prefix ... truncates and
+        // zero-extends the computed effective address").
+        if f.rip_relative {
+            return (regs.rip as u32).wrapping_add(f.disp as u32);
+        }
         let mut value = 0u32;
         if m.rm == 4 {
             let sib = f.sib.unwrap_or(isa::Sib::new(0));
@@ -4449,15 +4457,24 @@ impl<'a> Exec<'a> {
                     self.write_arg(f, insn.dst, size, src)?;
                 } else {
                     self.state.regs.write(0, size, false, dst);
-                    // A failed `CMPXCHG` still writes the destination back, so
-                    // a locked read-modify-write on the bus looks the same
-                    // either way. An access observer is not shown it: a
-                    // compare-and-exchange that does not match reports its
-                    // load and no store (`core::exec::observe`).
-                    self.observe_mute(true);
-                    let written = self.write_arg(f, insn.dst, size, dst);
-                    self.observe_mute(false);
-                    written?;
+                    // A failed `CMPXCHG` still writes a destination in
+                    // memory back, so a locked read-modify-write on the bus
+                    // looks the same either way. An access observer is not
+                    // shown it: a compare-and-exchange that does not match
+                    // reports its load and no store (`core::exec::observe`).
+                    //
+                    // A destination *register* is not written: a 32-bit one
+                    // keeps its upper half, where a write would have
+                    // zero-extended it. Observed on an AMD Zen 5 part
+                    // (`0F B1 C2` with `RDX` = fb43ebbe5eee45f8 leaves it
+                    // whole); the manuals' pseudocode has "DEST := TEMP" on
+                    // this path and does not say which.
+                    if !f.rm_is_register() {
+                        self.observe_mute(true);
+                        let written = self.write_arg(f, insn.dst, size, dst);
+                        self.observe_mute(false);
+                        written?;
+                    }
                 }
             }
             Op::BSWAP => {
@@ -4481,6 +4498,14 @@ impl<'a> Exec<'a> {
                 }
             }
             Op::LEA => {
+                // A register is not an address: "#UD If source operand is
+                // not a memory location" (*Intel SDM* volume 2, `LEA`), in
+                // every mode. An 8086 has no invalid-opcode exception and
+                // stores the address its last instruction computed, which is
+                // what the corpus holds it to.
+                if f.rm_is_register() && !self.legacy() {
+                    return Err(Fault::bare(VEC_UD));
+                }
                 let offset = self.ea().1;
                 // The address size decides how much of the address exists; the
                 // operand size decides how much of it is stored.
@@ -5151,19 +5176,28 @@ impl<'a> Exec<'a> {
         // Everything the instruction can fault on is asked first, so that
         // one that faults has pushed nothing: the pushes — the frame
         // pointer, a pointer for each enclosing level, and the new frame's
-        // own — and then the stack pointer it ends with, of which the
-        // instruction page says `#PF` "if a write using the final value of
-        // the stack pointer (within the current stack segment) would cause
-        // a page fault" and `#SS(0)` "if the new value of the SP or ESP
-        // register is outside the stack segment limit" (*Intel SDM* volume
-        // 2, `ENTER`).
+        // own — the loads of the enclosing frames' pointers, and then the
+        // stack pointer it ends with, of which the instruction page says
+        // `#PF` "if a write using the final value of the stack pointer
+        // (within the current stack segment) would cause a page fault" and
+        // `#SS(0)` "if the new value of the SP or ESP register is outside
+        // the stack segment limit" (*Intel SDM* volume 2, `ENTER`).
+        //
+        // That last write is real at every nesting level, zero included,
+        // and is as wide as the operand: on an AMD Zen 5 part `enter
+        // 0x8000, 0` faults with the page-fault error code of a write when
+        // any of the eight bytes at the new `RSP` is unmapped or read-only,
+        // and runs when the page below them is. (That part has made its
+        // pushes by then, which this core does not copy: see
+        // `docs/cpu/x86.md` on stores that tear.)
+        //
+        // They are asked in the order the instruction would reach them, so
+        // that the fault is the one a processor reports: the frame pointer's
+        // push, then for each enclosing level its load and its push, then
+        // the new frame pointer's push, then the final stack pointer. A
+        // display read through a non-canonical `RBP` is `#SS` there even
+        // when the frame of locals would also have run off the stack.
         let pushes = u64::from(size) * (1 + u64::from(level));
-        self.require_pushes(pushes)?;
-        if frame != 0 && !self.legacy() {
-            let width = self.stack_addr_size();
-            let end = self.sp().wrapping_sub(pushes).wrapping_sub(frame) & Self::mask(width);
-            self.require_writable(seg::SS, end, u64::from(size))?;
-        }
         // The enclosing frames' pointers are loaded before the first push
         // for the same reason, where no push could have changed what they
         // load: the display they come from is above the stack pointer in
@@ -5180,11 +5214,19 @@ impl<'a> Exec<'a> {
         let apart =
             !self.legacy() && from >= span && sp >= pushes && (from - span >= sp || from <= low);
         let mut loaded = [0u64; 31];
-        if apart {
+        if apart && copies > 0 {
+            self.require_pushes(u64::from(size))?;
             for i in 0..copies {
                 let at = from.wrapping_sub((i + 1) * u64::from(size)) & Self::mask(stack);
                 loaded[i as usize] = self.read_mem(seg::SS, at, size)?;
+                self.require_pushes(u64::from(size) * (i + 2))?;
             }
+        }
+        self.require_pushes(pushes)?;
+        if frame != 0 && !self.legacy() {
+            let width = self.stack_addr_size();
+            let end = self.sp().wrapping_sub(pushes).wrapping_sub(frame) & Self::mask(width);
+            self.require_writable(seg::SS, end, u64::from(size))?;
         }
         self.push(bp, size)?;
         let frame_ptr = self.sp();
@@ -5398,15 +5440,17 @@ impl<'a> Exec<'a> {
         } else {
             (raw & 0x1f) as u8
         };
-        if count == 0 && !self.legacy() {
-            // A 386 with a zero count does nothing at all — no flags, and no
-            // write-back either, which matters for a memory-mapped operand.
-            return Ok(());
-        }
-        // On an 8086 the write-back happens even when the count is zero and
-        // nothing changed: the 8088 still drives the operand back onto the
-        // bus, which a memory-mapped device would see. The flags, by contrast,
-        // really are left alone.
+        // The write-back happens even when the count is zero and nothing
+        // changed; the flags, by contrast, really are left alone ("If the
+        // count is 0, the flags are not affected", *Intel SDM* volume 2,
+        // `SAL/SAR/SHL/SHR`, which says nothing of the destination). An 8088
+        // still drives the operand back onto the bus, which a memory-mapped
+        // device would see. A later part writes it too: a destination on a
+        // read-only page faults, and a 32-bit destination register has its
+        // upper half cleared as by any other doubleword write — `40 C1 E2
+        // 20`, `shl edx, 32`, takes `RDX` from ffffffff9aa7dab9 to
+        // 9aa7dab9. Observed on an AMD Zen 5 part, for all seven operations
+        // and for an immediate count and one in `CL`.
         let a = self.read_arg(f, insn.dst, size)?;
         let r = self.shift_value(insn.op, a, count, size);
         self.write_arg(f, insn.dst, size, r)
@@ -5525,11 +5569,17 @@ impl<'a> Exec<'a> {
         } else {
             (raw & 0x1f) as u8
         };
+        let dst = self.read_arg(f, insn.dst, size)?;
         if count == 0 {
-            return Ok(());
+            // No flag changes, and the destination is written back as it
+            // was — which faults on a read-only page and clears the upper
+            // half of a 32-bit register (`0F AD CC` with a zero `CL` takes
+            // `RSP` from 6000090b0 to 90b0). "If the count operand is 0,
+            // flags are not affected" is all *Intel SDM* volume 2, `SHRD`,
+            // says of it; the write is as observed on an AMD Zen 5 part.
+            return self.write_arg(f, insn.dst, size, dst);
         }
         let bits = u32::from(size) * 8;
-        let dst = self.read_arg(f, insn.dst, size)?;
         let src = self.read_arg(f, insn.src, size)?;
         let mask = Self::mask(size);
         let n = u32::from(count);

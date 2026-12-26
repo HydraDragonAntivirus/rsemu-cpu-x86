@@ -1,6 +1,6 @@
 [package]
 name          = "rsemu-cpu-x86"
-version       = "0.4.9"
+version       = "0.4.11"
 edition       = "2024"
 # The floor rsemu holds to (its Cargo.toml says why); CI builds on it.
 rust-version  = "1.95"
@@ -34,7 +34,7 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-float = { version = "0.2.4", default-features = false, optional = true }
+rsemu-float = { version = "0.2.5", default-features = false, optional = true }
 rsemu-core = { version = "0.2.11", default-features = false, optional = true }
 rsemu-ir = { version = "0.2", default-features = false, optional = true }
 # Our fork so the x86-64 host backend can be built on Windows too;
