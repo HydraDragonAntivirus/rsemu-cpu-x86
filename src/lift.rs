@@ -2425,8 +2425,10 @@ impl<'a> Lifter<'a> {
     }
 
     fn mem_load(&mut self, sr: u8, addr: Temp, size: u8) -> Temp {
-        self.linkable = false;
         let flat = self.flat(sr);
+        if !flat {
+            self.linkable = false;
+        }
         if flat && sr == seg::SS {
             self.require_stack(addr);
         }
@@ -2441,8 +2443,10 @@ impl<'a> Lifter<'a> {
     }
 
     fn mem_store(&mut self, sr: u8, addr: Temp, value: Temp, size: u8) {
-        self.linkable = false;
         let flat = self.flat(sr);
+        if !flat {
+            self.linkable = false;
+        }
         if flat && sr == seg::SS {
             self.require_stack(addr);
         }
