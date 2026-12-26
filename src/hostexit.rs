@@ -155,6 +155,12 @@ pub(super) struct HostExits {
     /// one of two overlapping ranges leaves the other exactly as it was
     /// armed.
     breaks: Vec<(u64, u64)>,
+    /// The same ranges merged and made disjoint, rebuilt lazily on the next
+    /// query after an arm/disarm. Queries are per block boundary and per
+    /// instruction, while arming happens once per run, so the list is kept in
+    /// its original form for exact removal and this is the fast lookup form.
+    merged: std::cell::RefCell<Vec<(u64, u64)>>,
+    merged_dirty: std::cell::Cell<bool>,
 }
 
 impl HostExits {
@@ -191,16 +197,30 @@ impl HostExits {
     /// `linear` can hold it.
     #[inline]
     pub(super) fn breaks_at(&self, linear: u64) -> bool {
-        let candidates = self.breaks.partition_point(|&(first, _)| first <= linear);
-        self.breaks[..candidates]
-            .iter()
-            .any(|&(_, last)| linear <= last)
+        if self.merged_dirty.get() {
+            let mut merged = self.merged.borrow_mut();
+            merged.clear();
+            for &(first, last) in &self.breaks {
+                if let Some((_, prev_last)) = merged.last_mut()
+                    && first <= prev_last.saturating_add(1)
+                {
+                    *prev_last = (*prev_last).max(last);
+                } else {
+                    merged.push((first, last));
+                }
+            }
+            self.merged_dirty.set(false);
+        }
+        let merged = self.merged.borrow();
+        let candidates = merged.partition_point(|&(first, _)| first <= linear);
+        candidates > 0 && linear <= merged[candidates - 1].1
     }
 
     /// Arm the inclusive pair `(first, last)`.
     pub(super) fn add(&mut self, pair: (u64, u64)) {
         let at = self.breaks.partition_point(|&p| p <= pair);
         self.breaks.insert(at, pair);
+        self.merged_dirty.set(true);
     }
 
     /// Disarm one breakpoint armed as exactly `(first, last)`.
@@ -208,6 +228,7 @@ impl HostExits {
         match self.breaks.iter().position(|&p| p == pair) {
             Some(at) => {
                 self.breaks.remove(at);
+                self.merged_dirty.set(true);
                 true
             }
             None => false,
@@ -217,6 +238,8 @@ impl HostExits {
     /// Disarm every breakpoint.
     pub(super) fn clear(&mut self) {
         self.breaks.clear();
+        self.merged.borrow_mut().clear();
+        self.merged_dirty.set(false);
     }
 
     /// The armed breakpoints, as half-open ranges where they fit one.
