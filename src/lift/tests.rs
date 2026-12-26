@@ -13,6 +13,7 @@ fn flat_world() -> World {
         bits: Bits::B32,
         cs_base: 0,
         seg_base: [0; seg::COUNT],
+        flat_data: true,
         cmov: true,
         generation: 0,
         origin: Origin::Flat,

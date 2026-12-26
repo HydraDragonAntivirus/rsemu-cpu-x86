@@ -450,9 +450,6 @@ impl Tlb {
     ///   nothing is lost that was reachable.
     #[cfg(feature = "jit")]
     pub fn attach_shadow(&mut self, space: alloc::sync::Arc<rsemu_core::space::AddressSpace>) {
-        if !matches!(self.buffers, Buffers::Split) {
-            return;
-        }
         let shadow = rsemu_jit::Tlb::with_entries(space, DTLB_ENTRIES as u64);
         debug_assert_eq!(
             shadow.entries(),
@@ -1150,7 +1147,7 @@ impl Exec<'_> {
     /// [`FastMem`]: rsemu_jit::FastMem
     #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
     pub(super) fn mem_plan(&mut self, kind: rsemu_ir::AccessKind) -> Option<rsemu_jit::MemPlan> {
-        if !self.state.sys.paging() || self.lines.a20_mask() != u32::MAX {
+        if self.lines.a20_mask() != u32::MAX {
             return None;
         }
         let ctx = rsemu_jit::Context {
@@ -1161,6 +1158,33 @@ impl Exec<'_> {
         self.state.tlb.sync(generation);
         let shadow = self.state.tlb.shadow_mut()?;
         Some(shadow.plan(kind, ctx))
+    }
+
+    /// Fill the inlined-path shadow for an access in a flat, paging-off 32-bit
+    /// world: linear and physical are the same page and the guest cannot fault
+    /// a segment check, so the entry can be cached exactly as a walked one.
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    pub(super) fn refresh_flat_shadow(&mut self, linear: u64, write: bool, user: bool) {
+        if self.state.sys.paging() || self.lines.a20_mask() != u32::MAX {
+            return;
+        }
+        let ctx = rsemu_jit::Context {
+            level: if user { 3 } else { 0 },
+            translating: true,
+        };
+        let Some(shadow) = self.state.tlb.shadow_mut() else {
+            return;
+        };
+        let kind = if write {
+            rsemu_ir::AccessKind::Store
+        } else {
+            rsemu_ir::AccessKind::Load
+        };
+        let phys = linear;
+        shadow.fill(kind, linear, phys, ctx);
+        if write {
+            shadow.fill(rsemu_ir::AccessKind::Load, linear, phys, ctx);
+        }
     }
 
     /// A data read or write — the common case, and the one every operand

@@ -1052,6 +1052,10 @@ pub struct World {
     pub cs_base: u64,
     /// The cached base of each of the six segment registers.
     pub seg_base: [u64; seg::COUNT],
+    /// Whether DS/ES/SS are flat: base zero and a full 4 GiB limit. In a
+    /// flat 32-bit world a data access needs no segment check, so it may take
+    /// the inlined memory path just as a long-mode one does.
+    pub flat_data: bool,
     /// Whether `CMOVcc` decodes on this part.
     pub cmov: bool,
     /// A counter naming this world, bumped by whoever builds it whenever any
@@ -1177,11 +1181,17 @@ impl World {
                 (false, sr) => sys.seg(sr).base,
             };
         }
+        let flat_data = long
+            || [seg::DS, seg::ES, seg::SS].iter().all(|&sr| {
+                let d = sys.seg(sr);
+                d.base == 0 && d.limit == 0xffff_ffff
+            });
         Some(World {
             variant,
             bits: if long { Bits::B64 } else { Bits::B32 },
             cs_base: if long { 0 } else { cs.base },
             seg_base,
+            flat_data,
             // A property of the *instance* rather than of the part number
             // (`ROADMAP.md` §6.1.1): `Exec` raises `#UD` for a `CMOVcc` when
             // this is clear, and a 386 and a 486 both have it clear by
@@ -1410,6 +1420,7 @@ pub fn key(world: &World, shape: Shape, smc: Smc, flags: Flags) -> u64 {
         // to different instructions in each, so the number that names the part
         // cannot name the world.
         | (u64::from(world.long()) << 8)
+        | (u64::from(world.flat_data) << 9)
         | world.origin.key_bits(world.generation)
 }
 
@@ -1714,6 +1725,12 @@ enum Plan {
     Cwd,
     /// `BSWAP`.
     Bswap,
+    /// `LODSB`/`LODSW` (32-bit flat): load from DS:SI/ESI and step.
+    Lods { size: u8 },
+    /// `STOSB`/`STOSW` (32-bit flat): store to ES:DI/EDI and step.
+    Stos { size: u8 },
+    /// `LOOP rel` (32-bit): decrement ECX and branch while non-zero.
+    Loop { target: u64 },
     /// `NOP`, and nothing else.
     Nop,
 }
@@ -1797,6 +1814,7 @@ impl Plan {
             | Plan::BitScan { .. }
             | Plan::CallRel { .. } => true,
             Plan::Push | Plan::Pop => !Lifter::touches_memory(f),
+            Plan::Lods { .. } | Plan::Stos { .. } | Plan::Loop { .. } => true,
             _ => false,
         }
     }
@@ -2172,6 +2190,15 @@ impl<'a> Lifter<'a> {
         self.fl[i] = Some(t);
     }
 
+    fn string_step(&mut self) -> Temp {
+        let rest = self.read_rest();
+        let df = self.bit(rest, 10);
+        let df64 = self.widen(df);
+        let twice = self.b.binary(Opcode::ADD, Type::I64, df64, df64);
+        let one = self.konst(1);
+        self.b.binary(Opcode::SUB, Type::I64, one, twice)
+    }
+
     fn read_rest(&mut self) -> Temp {
         match self.rest {
             Some(t) => t,
@@ -2360,7 +2387,7 @@ impl<'a> Lifter<'a> {
         if !self.flat_insn || self.flat_used > 0 {
             return false;
         }
-        if !self.world.long()
+        if (!self.world.long() && !self.world.flat_data)
             || matches!(sr, seg::FS | seg::GS)
             || self.world.seg_base[sr as usize] != 0
         {
@@ -2429,7 +2456,7 @@ impl<'a> Lifter<'a> {
         if !flat {
             self.linkable = false;
         }
-        if flat && sr == seg::SS {
+        if flat && sr == seg::SS && self.world.long() {
             self.require_stack(addr);
         }
         let mem = Self::mem_op(size, sr, AccessKind::Load, flat);
@@ -3619,6 +3646,89 @@ impl<'a> Lifter<'a> {
                 self.write_r(index, masked);
                 Flow::Continue(next_eip)
             }
+            Plan::Lods { .. } => {
+                let si = self.read_reg(6, 4, false);
+                let v = self.mem_load(seg::DS, si, 1);
+                self.write_reg(0, 1, false, v);
+                let step = self.string_step();
+                let moved = self.b.binary(Opcode::ADD, Type::I64, si, step);
+                let sp = self.mask_to(moved, self.world.addr_mask());
+                self.write_r(6, sp);
+                Self::flow(next_eip, true, false)
+            }
+            Plan::Stos { .. } => {
+                let al = self.read_reg(0, 1, false);
+                let di = self.read_reg(7, 4, false);
+                self.mem_store(seg::ES, di, al, 1);
+                let step = self.string_step();
+                let moved = self.b.binary(Opcode::ADD, Type::I64, di, step);
+                let sp = self.mask_to(moved, self.world.addr_mask());
+                self.write_r(7, sp);
+                Self::flow(next_eip, true, true)
+            }
+            Plan::Loop { target } => {
+                let ecx = self.read_reg(1, 4, false);
+                let one = self.konst(1);
+                let dec = self.b.binary(Opcode::SUB, Type::I64, ecx, one);
+                let dec = self.mask_to(dec, 0xffff_ffff);
+                self.write_r(1, dec);
+                let zero = self.zero();
+                let cond = self.b.setcond(Cond::Ne, Type::I64, dec, zero);
+                if !self.shape.merges() {
+                    let then = self.konst(target);
+                    let other = self.konst(next_eip);
+                    let sel = self.b.emit(Opcode::MOVCOND, Type::I64, &[cond, then, other]);
+                    self.pc_out = Some(sel);
+                    return Flow::Transfer;
+                }
+                if target == self.entry && self.linkable {
+                    self.linkable = false;
+                    let zero_bit = self.kbit(false);
+                    let leave = self.b.emit_raw(
+                        Opcode::BRCOND,
+                        Type::I1,
+                        None,
+                        None,
+                        &[cond, zero_bit],
+                        None,
+                        Some(Cond::Eq),
+                        0,
+                    );
+                    let pc = self.konst(self.entry);
+                    let mut live = self.live_state(0);
+                    live.push((RIP, pc));
+                    self.b.insn_start(InsnStart {
+                        pc: self.entry,
+                        next_pc: self.entry,
+                        ticks: self.ticks,
+                        live,
+                    });
+                    self.b.emit_raw(
+                        Opcode::GOTO_TB,
+                        Type::I64,
+                        None,
+                        None,
+                        &[],
+                        Some(Const::Int(u128::from(self.entry))),
+                        None,
+                        0,
+                    );
+                    let after = self.b.next_index() as u32;
+                    self.b.patch_aux(leave, after);
+                    return Flow::Continue(next_eip);
+                }
+                let target_here = self.world.linear(target) & !PAGE_MASK == self.page;
+                let inline_taken = target < eip && target_here;
+                let (exit_pc, next, exit_when) = if inline_taken {
+                    (next_eip, target, false)
+                } else if target_here {
+                    (target, next_eip, true)
+                } else {
+                    (target, next_eip, true)
+                };
+                self.side_exit(cond, exit_when, exit_pc);
+                Flow::Continue(next)
+            }
             Plan::Nop => Flow::Continue(next_eip),
         }
     }
@@ -4349,6 +4459,11 @@ fn classify(world: &World, f: &Fields, next_eip: u64) -> Option<Plan> {
         // not ignore it, so what the frontend reproduced was a divergence
         // nothing generated. The encoding leaves the subset rather than
         // growing a second `XCHG` path for one byte of it.
+        Op::LODSB if !long && world.flat_data && f.opsize == 4 => Plan::Lods { size: 1 },
+        Op::STOSB if !long && world.flat_data && f.opsize == 4 => Plan::Stos { size: 1 },
+        Op::LOOP if !long => Plan::Loop {
+            target: static_target(long, relative(f, next_eip))?,
+        },
         Op::NOP if f.rex & 1 != 0 => return None,
         Op::NOP => Plan::Nop,
         // The reserved-NOP space — `0F 0D` and `0F 18`-`0F 1F`, the multi-byte

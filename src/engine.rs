@@ -2064,7 +2064,12 @@ impl IrHost for Host<'_, '_> {
         }
         self.settled();
         match done {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                if mem.seg.is_none() && !self.exec.state.sys.paging() {
+                    self.exec.refresh_flat_shadow(addr, false, self.exec.cpl() == 3);
+                }
+                Ok(v)
+            }
             Err(fault) => Err(self.raise(fault)),
         }
     }
@@ -2100,7 +2105,12 @@ impl IrHost for Host<'_, '_> {
         }
         self.settled();
         match done {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if mem.seg.is_none() && !self.exec.state.sys.paging() {
+                    self.exec.refresh_flat_shadow(addr, true, self.exec.cpl() == 3);
+                }
+                Ok(())
+            }
             Err(fault) => Err(self.raise(fault)),
         }
     }
