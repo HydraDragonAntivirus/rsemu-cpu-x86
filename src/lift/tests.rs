@@ -14,6 +14,8 @@ fn flat_world() -> World {
         cs_base: 0,
         seg_base: [0; seg::COUNT],
         flat_data: true,
+        cpl: 0,
+        flag_mask: Variant::I80386.flag_mask(),
         cmov: true,
         generation: 0,
         origin: Origin::Flat,

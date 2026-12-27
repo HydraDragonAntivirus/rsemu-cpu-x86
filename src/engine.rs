@@ -1541,9 +1541,10 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
                 // the last retired instruction's last byte back through the
                 // frame of whichever block retired it.
                 if host.frame != self.at.frame {
-                    host.last_store_vpage = u64::MAX;
+                    host.last_store_vpage = [u64::MAX; 8];
                 }
                 host.frame = self.at.frame;
+                host.note_code_page(self.at.frame);
                 host.world = self.at.world;
                 host.topology = host.exec.mem.generation();
                 Ok(Entry::Ready)
@@ -1711,12 +1712,21 @@ struct Host<'a, 'e> {
     /// cleared by every one the backend served. While it is set, a published
     /// [`OPEN_BUS`] is dropped: `Exec` has the newer byte, by construction.
     bus_locked: u64,
-    /// 1-entry cache of the last virtual page whose `RamStore` dirty bit,
-    /// `DirtyPages` log, and non-SMC status (`page != self.frame`) were settled.
-    /// `u64::MAX` means empty.
-    last_store_vpage: u64,
-    /// `st_tag` matching `last_store_vpage`.
-    last_store_tag: u64,
+    /// 8-entry direct-mapped cache of virtual pages whose `RamStore` dirty
+    /// bit, `DirtyPages` log, and non-SMC status were settled.
+    /// Indexed by `(addr >> 12) & 7`. `u64::MAX` means empty.
+    last_store_vpage: [u64; 8],
+    /// `st_tag` matching each entry of `last_store_vpage`.
+    last_store_tag: [u64; 8],
+    /// Exact physical code pages entered in this run (up to 4) before falling
+    /// back to `code_bloom` to avoid false positives like 256 KiB aliasing.
+    code_pages: [u64; 4],
+    code_pages_n: u8,
+    /// Overflow bloom filter of physical code pages (`(page >> 12) & 63`).
+    code_bloom: u64,
+    /// Set when any store touches a page in `code_pages` (or `code_bloom` on
+    /// overflow) since the last `drain_dirty`.
+    store_may_hit_code: bool,
 }
 
 impl<'a, 'e> Host<'a, 'e> {
@@ -1754,8 +1764,12 @@ impl<'a, 'e> Host<'a, 'e> {
             // Nothing has run, so nothing has replaced what `Exec` already
             // holds.
             bus_locked: 1,
-            last_store_vpage: u64::MAX,
-            last_store_tag: 0,
+            last_store_vpage: [u64::MAX; 8],
+            last_store_tag: [0; 8],
+            code_pages: [at.frame, u64::MAX, u64::MAX, u64::MAX],
+            code_pages_n: 1,
+            code_bloom: 0,
+            store_may_hit_code: false,
         }
     }
 
@@ -1871,9 +1885,53 @@ impl<'a, 'e> Host<'a, 'e> {
     /// The same checks [`admit`] makes before a block starts, read off the
     /// state a running block cannot have changed while it stayed in its lifted
     /// subset, plus the host breakpoint at the block's entry PC.
-    fn entry_blocked(&self) -> bool {
+    #[inline]
+    fn note_code_page(&mut self, page: u64) {
+        let n = self.code_pages_n as usize;
+        if n <= 4 {
+            for &p in &self.code_pages[..n] {
+                if p == page {
+                    return;
+                }
+            }
+            if let Some(shadow) = self.exec.state.tlb.shadow_mut() {
+                shadow.set_store_settled(page, false);
+            }
+            if n < 4 {
+                self.code_pages[n] = page;
+                self.code_pages_n = (n + 1) as u8;
+                return;
+            }
+            // Overflow to bloom filter.
+            for &p in &self.code_pages {
+                self.code_bloom |= 1u64 << ((p >> 12) & 63);
+            }
+            self.code_pages_n = 5;
+        } else if let Some(shadow) = self.exec.state.tlb.shadow_mut() {
+            shadow.set_store_settled(page, false);
+        }
+        self.code_bloom |= 1u64 << ((page >> 12) & 63);
+    }
+
+    #[inline]
+    fn may_hit_code(&self, page: u64) -> bool {
+        let n = self.code_pages_n as usize;
+        if n <= 4 {
+            for &p in &self.code_pages[..n] {
+                if p == page {
+                    return true;
+                }
+            }
+            false
+        } else {
+            self.code_bloom & (1u64 << ((page >> 12) & 63)) != 0
+        }
+    }
+
+    #[inline]
+    fn entry_blocked_no_breaks(&self) -> bool {
         let st = &*self.exec.state;
-        if st.reset_pending
+        st.reset_pending
             || st.shutdown
             || st.halted
             || st.wait_for_sipi
@@ -1883,7 +1941,10 @@ impl<'a, 'e> Host<'a, 'e> {
             || st.pending_db != 0
             || self.exec.observed()
             || self.pins()
-        {
+    }
+
+    fn entry_blocked(&self) -> bool {
+        if self.entry_blocked_no_breaks() {
             return true;
         }
         let pc = self.slots[RIP.0 as usize];
@@ -1951,6 +2012,9 @@ impl<'a, 'e> Host<'a, 'e> {
             // records, which is what makes the comparison below one `==`.
             let page = self.exec.wrote[i];
             self.dirty.note(page, 1);
+            if self.may_hit_code(page) {
+                self.store_may_hit_code = true;
+            }
             // [`Smc::HostGuard`], and the whole of it. A store into the page
             // this block's own instructions came from means every instruction
             // after it is a translation of bytes that no longer exist, so the
@@ -2222,6 +2286,7 @@ fn end_of(mark: &InsnStart) -> Option<u64> {
 impl StoreLog for Host<'_, '_> {
     fn drain_dirty(&mut self, sink: &mut dyn FnMut(u64)) {
         self.dirty.drain_dirty(sink);
+        self.store_may_hit_code = false;
     }
 }
 
@@ -2262,6 +2327,23 @@ impl StoreLog for Host<'_, '_> {
 ///   translations land in a thirty-two-slot array a sixty-four-slot shadow
 ///   cannot index in lockstep with.
 impl FastMem for Host<'_, '_> {
+    fn mem_plans(&mut self) -> (Option<rsemu_jit::MemPlan>, Option<rsemu_jit::MemPlan>) {
+        if self.exec.lines.a20_mask() != u32::MAX {
+            return (None, None);
+        }
+        let ctx = rsemu_jit::Context {
+            level: if self.exec.cpl() == 3 { 3 } else { 0 },
+            translating: true,
+        };
+        let Some(shadow) = self.exec.state.tlb.shadow_mut() else {
+            return (None, None);
+        };
+        (
+            Some(shadow.plan(rsemu_ir::AccessKind::Load, ctx)),
+            Some(shadow.plan(rsemu_ir::AccessKind::Store, ctx)),
+        )
+    }
+
     fn load_plan(&mut self) -> Option<rsemu_jit::MemPlan> {
         self.exec.mem_plan(rsemu_ir::AccessKind::Load)
     }
@@ -2301,6 +2383,54 @@ impl FastMem for Host<'_, '_> {
     /// otherwise.
     fn links(&self) -> bool {
         true
+    }
+
+    fn defers_loads(&self) -> bool {
+        self.exec.position.is_none()
+    }
+
+    fn jumps(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn jump_key(&mut self, _pc: u64) -> Option<u64> {
+        // Breakpoints cannot change during a single `run_chained`, and every
+        // entry in the jump table was already passed through `admit` (which
+        // checks `breaks_at`).
+        if self.exec.position.is_some()
+            || self.exec.state.sys.paging()
+            || self.overflowed
+            || self.store_may_hit_code
+            || self.used >= self.limit
+            || self.exec.mem.generation() != self.topology
+            || self.entry_blocked_no_breaks()
+        {
+            return None;
+        }
+        Some(
+            self.world
+                .generation
+                .wrapping_add(1)
+                ^ self.topology.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        )
+    }
+
+    fn jump_note(&mut self) -> u64 {
+        self.frame
+    }
+
+    #[inline]
+    fn jump_taken(&mut self, note: u64) {
+        if self.frame != note {
+            self.frame = note;
+            self.last_store_vpage = [u64::MAX; 8];
+        }
+        self.note_code_page(note);
+    }
+
+    fn jump_keeps_plans(&self) -> bool {
+        self.exec.position.is_none() && !self.exec.state.sys.paging()
     }
 
     /// The run's room, or zero while entry work is pending.
@@ -2361,8 +2491,8 @@ impl FastMem for Host<'_, '_> {
             Some((
                 u64::from(self.exec.variant().bus_clocks()),
                 &raw mut self.bus_locked,
-                &raw mut self.last_store_vpage,
-                &raw mut self.last_store_tag,
+                self.last_store_vpage.as_mut_ptr(),
+                self.last_store_tag.as_mut_ptr(),
             ))
         } else {
             None
@@ -2490,13 +2620,24 @@ impl FastMem for Host<'_, '_> {
         self.exec.mem.monitor().note_store(phys, bytes);
         let page = phys & !PAGE_MASK;
         self.dirty.note(page, 1);
+        let code_hit = self.may_hit_code(page);
+        if code_hit {
+            self.store_may_hit_code = true;
+        }
         if page == self.frame {
-            self.last_store_vpage = u64::MAX;
+            self.last_store_vpage = [u64::MAX; 8];
+            if let Some(shadow) = self.exec.state.tlb.shadow_mut() {
+                shadow.set_store_settled(addr, false);
+            }
             self.hand_back();
+        } else if code_hit {
+            self.last_store_vpage = [u64::MAX; 8];
+            if let Some(shadow) = self.exec.state.tlb.shadow_mut() {
+                shadow.set_store_settled(addr, false);
+            }
         } else if self.exec.position.is_none() && !self.exec.mem.monitor().has_registrations() {
-            if let Some(plan) = self.store_plan() {
-                self.last_store_vpage = addr & !PAGE_MASK;
-                self.last_store_tag = plan.tag;
+            if let Some(shadow) = self.exec.state.tlb.shadow_mut() {
+                shadow.set_store_settled(addr, true);
             }
         }
         if self.pins() {

@@ -1056,6 +1056,10 @@ pub struct World {
     /// flat 32-bit world a data access needs no segment check, so it may take
     /// the inlined memory path just as a long-mode one does.
     pub flat_data: bool,
+    /// Current privilege level (`CS.DPL` in protected mode).
+    pub cpl: u8,
+    /// Effective `EFLAGS` writable mask (`Config::flag_mask()`).
+    pub flag_mask: u32,
     /// Whether `CMOVcc` decodes on this part.
     pub cmov: bool,
     /// A counter naming this world, bumped by whoever builds it whenever any
@@ -1192,6 +1196,8 @@ impl World {
             cs_base: if long { 0 } else { cs.base },
             seg_base,
             flat_data,
+            cpl: cs.dpl(),
+            flag_mask: cfg.flag_mask(),
             // A property of the *instance* rather than of the part number
             // (`ROADMAP.md` §6.1.1): `Exec` raises `#UD` for a `CMOVcc` when
             // this is clear, and a 386 and a 486 both have it clear by
@@ -1421,6 +1427,8 @@ pub fn key(world: &World, shape: Shape, smc: Smc, flags: Flags) -> u64 {
         // cannot name the world.
         | (u64::from(world.long()) << 8)
         | (u64::from(world.flat_data) << 9)
+        | (u64::from(world.cpl & 3) << 10)
+        | (u64::from(world.flag_mask & flags::ID != 0) << 12)
         | world.origin.key_bits(world.generation)
 }
 
@@ -1715,6 +1723,10 @@ enum Plan {
     Carry(Option<bool>),
     /// `CLD`/`STD`.
     Direction(bool),
+    /// `PUSHF`/`PUSHFD`/`PUSHFQ`.
+    Pushf,
+    /// `POPF`/`POPFD`/`POPFQ`.
+    Popf,
     /// `LAHF`.
     Lahf,
     /// `SAHF`.
@@ -1762,6 +1774,7 @@ impl Plan {
             Plan::BitScan { .. } => 1 << F_ZF,
             Plan::Carry(_) => 1 << F_CF,
             Plan::Sahf => LOW_FIVE,
+            Plan::Popf => ALL_FLAGS,
             _ => 0,
         }
     }
@@ -1814,6 +1827,7 @@ impl Plan {
             | Plan::BitScan { .. }
             | Plan::CallRel { .. } => true,
             Plan::Push | Plan::Pop => !Lifter::touches_memory(f),
+            Plan::Pushf | Plan::Popf => true,
             Plan::Lods { .. } | Plan::Stos { .. } | Plan::Loop { .. } => true,
             _ => false,
         }
@@ -3572,6 +3586,69 @@ impl<'a> Lifter<'a> {
                 self.rest = Some(updated);
                 Flow::Continue(next_eip)
             }
+            Plan::Pushf => {
+                let rest = self.read_rest();
+                let mut value = self.and_const(rest, !u64::from(flags::VM | flags::RF));
+                for (i, &bit) in FLAG_BITS.iter().enumerate() {
+                    let f = self.read_flag(i);
+                    let wide = self.widen(f);
+                    value = self.deposit(value, wide, bit.trailing_zeros(), 1);
+                }
+                self.push(value, f.opsize);
+                Self::flow(next_eip, true, true)
+            }
+            Plan::Popf => {
+                let raw = self.pop(f.opsize);
+                let rest = self.read_rest();
+                let mut old = rest;
+                for (i, &bit) in FLAG_BITS.iter().enumerate() {
+                    let f = self.read_flag(i);
+                    let wide = self.widen(f);
+                    old = self.deposit(old, wide, bit.trailing_zeros(), 1);
+                }
+                let mut keep = flags::POPF_FORBIDDEN;
+                if f.opsize == 2 {
+                    keep |= 0xffff_0000;
+                }
+                if self.world.cpl > 0 {
+                    keep |= flags::IOPL;
+                }
+                let keep_const = self.konst(u64::from(keep));
+                let keep_mask = if self.world.cpl > 0 {
+                    // Protected mode: IF is preserved when CPL > IOPL.
+                    let iopl_shift = self.konst(u64::from(flags::IOPL_SHIFT));
+                    let iopl = self.b.binary(Opcode::SHR, Type::I64, old, iopl_shift);
+                    let iopl = self.and_const(iopl, 3);
+                    let cpl = self.konst(u64::from(self.world.cpl));
+                    let gt = self.b.setcond(Cond::GtU, Type::I64, cpl, iopl);
+                    let if_bit = self.konst(u64::from(flags::IF));
+                    let with_if = self.b.binary(Opcode::OR, Type::I64, keep_const, if_bit);
+                    self.b.emit(Opcode::MOVCOND, Type::I64, &[gt, with_if, keep_const])
+                } else {
+                    keep_const
+                };
+                let all32 = self.konst(0xffff_ffff);
+                let not_keep = self.b.binary(Opcode::XOR, Type::I64, keep_mask, all32);
+                let new_part = self.b.binary(Opcode::AND, Type::I64, raw, not_keep);
+                let old_part = self.b.binary(Opcode::AND, Type::I64, old, keep_mask);
+                let merged = self.b.binary(Opcode::OR, Type::I64, new_part, old_part);
+                let masked = self.and_const(merged, u64::from(self.world.flag_mask));
+                let fixed = self.konst(u64::from(self.world.variant.flag_fixed()));
+                let norm = self.b.binary(Opcode::OR, Type::I64, masked, fixed);
+                let new_rest = self.and_const(norm, !u64::from(ARITH_MASK));
+                self.rest = Some(new_rest);
+                for (i, &bit) in FLAG_BITS.iter().enumerate() {
+                    let b = self.bit(norm, bit.trailing_zeros());
+                    self.write_flag(i, b);
+                }
+                // `TF` or `RF` becoming set must leave the block so the next
+                // instruction runs under the interpreter's trap/resume checks.
+                let trap_bits = self.and_const(norm, u64::from(flags::TF | flags::RF));
+                let zero = self.zero();
+                let trap_set = self.b.setcond(Cond::Ne, Type::I64, trap_bits, zero);
+                self.side_exit(trap_set, true, next_eip);
+                Self::flow(next_eip, true, false)
+            }
             Plan::Lahf => {
                 // The packed low byte, assembled here and nowhere else. Bits 3
                 // and 5 have no storage and bit 1 always reads as one, all of
@@ -4417,6 +4494,8 @@ fn classify(world: &World, f: &Fields, next_eip: u64) -> Option<Plan> {
         // instance this world does not carry — so they are the interpreter's
         // there, which raises `#UD` or executes them as the part says.
         Op::LAHF | Op::SAHF if long => return None,
+        Op::PUSHF => Plan::Pushf,
+        Op::POPF => Plan::Popf,
         Op::LAHF => Plan::Lahf,
         Op::SAHF => Plan::Sahf,
         Op::CBW => Plan::Cbw,

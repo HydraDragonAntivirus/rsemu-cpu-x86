@@ -1185,6 +1185,8 @@ pub fn world(case: &Case) -> World {
         bits: if case.long { Bits::B64 } else { Bits::B32 },
         cs_base: 0,
         flat_data: seg_base[usize::from(seg::DS)] == 0,
+        cpl: 0,
+        flag_mask: config(case).flag_mask(),
         seg_base,
         // A 386 and a 486 both have `CMOVcc` clear by default, and `Exec`
         // raises `#UD` for one — so this has to be the core's own answer or the
