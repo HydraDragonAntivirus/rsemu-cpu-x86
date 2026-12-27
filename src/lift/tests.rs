@@ -827,11 +827,12 @@ fn a_long_mode_data_access_is_handed_to_the_backend_as_a_linear_address() {
     }
 }
 
-/// And below long mode it never does, because a segment there has a base
-/// and a limit that live in the descriptor cache.
+/// Below long mode a segment has a base and a limit that live in the
+/// descriptor cache, so only a world whose data segments are flat drops them.
 #[test]
-fn nothing_below_long_mode_is_handed_over_as_a_linear_address() {
-    for world in [flat_world(), paged_world(0x0020_0000)] {
+fn a_segmented_world_below_long_mode_keeps_the_segment_register() {
+    for mut world in [flat_world(), paged_world(0x0020_0000)] {
+        world.flat_data = false;
         let l = lift_at(
             &world,
             AT,
@@ -847,6 +848,53 @@ fn nothing_below_long_mode_is_handed_over_as_a_linear_address() {
             !inlinable(&ops[0]),
             "a segmented world must keep the segment register"
         );
+    }
+}
+
+/// `flat_data` vouches for `DS`, `ES` and `SS` alone. A `CS:` access below
+/// long mode is still checked against a code segment, which is never writable.
+#[test]
+fn a_flat_world_inlines_its_data_segments_and_not_cs() {
+    for (bytes, linear) in [
+        (&[0x8b, 0x03][..], true),
+        (&[0x2e, 0x8b, 0x03][..], false),
+        (&[0x2e, 0x89, 0x03][..], false),
+    ] {
+        let l = lift_at(
+            &flat_world(),
+            AT,
+            bytes,
+            Shape::default(),
+            Smc::HostGuard,
+            Flags::default(),
+        );
+        assert_eq!(l.insns, 1);
+        let ops = data_ops(&l.block);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(inlinable(&ops[0]), linear, "{bytes:02x?}");
+    }
+}
+
+/// With paging off below long mode nothing can fault on the write half, so a
+/// read-modify-write inlines both; under paging the page may be read-only.
+#[test]
+fn a_read_modify_write_is_inlined_only_where_its_write_cannot_fault() {
+    // `add [ebx], eax` and `shl dword [ebp-4], 8`.
+    for bytes in [&[0x01, 0x03][..], &[0xc1, 0x65, 0xfc, 0x08][..]] {
+        for (world, want) in [(flat_world(), true), (paged_world(0x0020_0000), false)] {
+            let l = lift_at(
+                &world,
+                AT,
+                bytes,
+                Shape::default(),
+                Smc::HostGuard,
+                Flags::default(),
+            );
+            assert_eq!(l.insns, 1);
+            let ops = data_ops(&l.block);
+            assert_eq!(ops.len(), 2);
+            assert!(ops.iter().all(|op| inlinable(op) == want), "{bytes:02x?}");
+        }
     }
 }
 

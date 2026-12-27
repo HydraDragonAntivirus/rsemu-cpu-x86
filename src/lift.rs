@@ -1185,8 +1185,9 @@ impl World {
                 (false, sr) => sys.seg(sr).base,
             };
         }
+        // `CS` is in the list for `RET`'s sake: see `Lifter::flat_budget_for`.
         let flat_data = long
-            || [seg::DS, seg::ES, seg::SS].iter().all(|&sr| {
+            || [seg::CS, seg::DS, seg::ES, seg::SS].iter().all(|&sr| {
                 let d = sys.seg(sr);
                 d.base == 0 && d.limit == 0xffff_ffff
             });
@@ -1978,7 +1979,7 @@ struct Lifter<'a> {
     /// Reset to `false` before every instruction and set by
     /// `Plan::one_last_access` alone, so an instruction nobody has thought
     /// about keeps the call it has always had. See `Lifter::flat`.
-    flat_insn: bool,
+    flat_budget: u8,
     /// How many memory accesses the instruction being lifted has emitted.
     ///
     /// Only the first may be flat, and `Plan::one_last_access` is supposed to
@@ -2025,7 +2026,7 @@ impl<'a> Lifter<'a> {
             ticks: 0,
             pc_out: None,
             static_exit: None,
-            flat_insn: false,
+            flat_budget: 0,
             flat_used: 0,
             ob: None,
         }
@@ -2397,12 +2398,35 @@ impl<'a> Lifter<'a> {
     ///   after the access publishes the boundary the instruction started at.
     /// * **The first access of the instruction**, for the same reason, asserted
     ///   rather than assumed.
+    /// How many of this instruction's accesses the backend may serve.
+    ///
+    /// One where [`Plan::one_last_access`] holds. With paging off, below long
+    /// mode and with flat segments there is no page protection and no limit
+    /// for a later access or a `RET` target to fail, so a read-modify-write
+    /// may inline both halves and a near `RET` its pop.
+    fn flat_budget_for(&self, plan: Plan, f: &Fields) -> u8 {
+        let unfaultable = !self.world.long()
+            && self.world.flat_data
+            && matches!(self.world.origin, Origin::Flat);
+        match plan {
+            Plan::Alu(_) | Plan::IncDec(_) | Plan::Not | Plan::Neg | Plan::Shift { .. }
+                if unfaultable && Self::touches_memory(f) =>
+            {
+                2
+            }
+            Plan::Ret { .. } if unfaultable => 1,
+            _ => u8::from(plan.one_last_access(f)),
+        }
+    }
+
     fn flat(&mut self, sr: u8) -> bool {
-        if !self.flat_insn || self.flat_used > 0 {
+        if self.flat_used >= self.flat_budget {
             return false;
         }
         if (!self.world.long() && !self.world.flat_data)
             || matches!(sr, seg::FS | seg::GS)
+            // `flat_data` vouches for the three data segments, not for `CS`.
+            || (!self.world.long() && sr == seg::CS)
             || self.world.seg_base[sr as usize] != 0
         {
             return false;
@@ -2488,7 +2512,7 @@ impl<'a> Lifter<'a> {
         if !flat {
             self.linkable = false;
         }
-        if flat && sr == seg::SS {
+        if flat && sr == seg::SS && self.world.long() {
             self.require_stack(addr);
         }
         let mem = Self::mem_op(size, sr, AccessKind::Store, flat);
@@ -3095,12 +3119,12 @@ impl<'a> Lifter<'a> {
         // backend's to serve. Decided here, before anything is emitted, because
         // the answer is a property of the whole instruction and not of the
         // access. See `Plan::one_last_access`.
-        self.flat_insn = plan.one_last_access(f);
+        self.flat_budget = self.flat_budget_for(plan, f);
         self.flat_used = 0;
         let flow = self.emit(f, plan, eip, next_eip);
         debug_assert!(
-            self.flat_used <= 1,
-            "an instruction `Plan::one_last_access` called single-access made two"
+            self.flat_used <= self.flat_budget,
+            "an instruction made more inlined accesses than it was allowed"
         );
         flow
     }

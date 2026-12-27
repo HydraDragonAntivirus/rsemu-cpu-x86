@@ -1742,6 +1742,8 @@ impl<'a, 'e> Host<'a, 'e> {
             slots[FLAG_SLOTS[i].0 as usize] = u64::from(eflags & bit != 0);
         }
         slots[EFLAGS_REST.0 as usize] = u64::from(eflags & !ARITH_MASK);
+        // So that a run which publishes none leaves the byte as it was.
+        slots[OPEN_BUS.0 as usize] = u64::from(exec.state.open_bus);
         let topology = exec.mem.generation();
         let used = exec.used;
         Host {
@@ -2070,6 +2072,9 @@ impl IrHost for Host<'_, '_> {
         if slot == OPEN_BUS {
             if self.bus_locked == 0 {
                 self.exec.state.open_bus = value as u8;
+                // `advance` copies the array's byte back once the run is
+                // over, so a publication through here has to reach it too.
+                self.slots[slot.0 as usize] = value as u64;
             }
             return;
         }
@@ -2388,6 +2393,17 @@ impl FastMem for Host<'_, '_> {
 
     fn defers_loads(&self) -> bool {
         self.exec.position.is_none()
+    }
+
+    /// The access half of [`Host::note_fast_load`] for a deferred load, so
+    /// that [`close_bus`] leaves the loaded byte on the bus.
+    #[inline]
+    fn deferred_access(&mut self, ended: bool) {
+        if ended {
+            self.end_access = 1;
+        } else {
+            self.cur_access = 1;
+        }
     }
 
     fn jumps(&self) -> bool {
