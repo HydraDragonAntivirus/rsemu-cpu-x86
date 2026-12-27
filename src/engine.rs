@@ -483,6 +483,8 @@ const CODE_BUFFER: u64 = 256 << 20;
 /// `accel::state` — there is nothing engine-specific in one to interchange.
 #[derive(Debug)]
 pub(super) struct Jit {
+    /// Whether anything has been run since the last [`Jit::flush`].
+    ran: bool,
     disp: Dispatcher,
     /// Everything a *boundary* consults, kept apart from the dispatcher
     /// because `Dispatcher::run` borrows itself for the length of a chain and
@@ -582,6 +584,7 @@ impl Jit {
         };
         let _ = host_code;
         Jit {
+            ran: false,
             disp,
             at: Boundary {
                 unlifted: Unlifted::new(),
@@ -629,6 +632,12 @@ impl Jit {
 
     /// Throw every translation away.
     pub(super) fn flush(&mut self) {
+        // Nothing has run since the last one, so there is nothing to throw
+        // away. A host arming its API window makes hundreds of these calls
+        // before its first instruction, and each would clear every table.
+        if !std::mem::take(&mut self.ran) {
+            return;
+        }
         self.disp.cache_mut().flush();
         self.at.unlifted.clear();
         self.at.cold.clear();
@@ -700,7 +709,7 @@ impl Jit {
     /// by hand — and a store it makes into a translated page has to be honoured
     /// exactly as one from the run loop is.
     pub(super) fn note_writes(&mut self, exec: &mut Exec<'_>) {
-        let Jit { disp, at } = self;
+        let Jit { disp, at, .. } = self;
         drain(disp, at, exec);
     }
 }
@@ -1242,7 +1251,12 @@ pub(super) fn advance(
     observe: Option<&mut Observing>,
     remaining: u64,
 ) -> (u64, Option<Exit>, u64) {
-    let Jit { disp, at: bound } = jit;
+    let Jit {
+        ran,
+        disp,
+        at: bound,
+    } = jit;
+    *ran = true;
     let mut exec = Exec::new(state, mem, io, cfg, lines)
         .with_position(position)
         .with_host(host)
