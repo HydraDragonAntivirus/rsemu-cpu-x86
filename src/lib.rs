@@ -968,6 +968,31 @@ impl Features {
         ..Features::I80486
     };
 
+    /// A 32-bit part with SSE2: the 486 additions, x87, MMX, FXSR and the
+    /// single- and double-precision vector units.
+    ///
+    /// What an MSVC or Delphi binary built for x86 assumes today — a modern
+    /// MSVC startup already reaches for `movq xmm0, [..]` in its first basic
+    /// block — and the floor every x86 operating system this century expects.
+    ///
+    /// Still a 32-bit part: `long`, `pae`, `nx` and the 64-bit-only extensions
+    /// stay off.
+    pub const I686_SSE2: Features = Features {
+        cr4: true,
+        msr: true,
+        mtrr: true,
+        cmov: true,
+        pse: true,
+        pge: true,
+        cx8: true,
+        fxsr: true,
+        sse: true,
+        sse2: true,
+        mmx: true,
+        clflush: true,
+        ..Features::I80486
+    };
+
     /// What the baseline x86-64 part has.
     ///
     /// Every one of these is architecturally required of a processor that
@@ -1486,6 +1511,13 @@ impl Config {
     pub const I80486: Config = Config {
         variant: Variant::I80486,
         features: Features::I80486,
+        ..Config::I8088
+    };
+
+    /// A 32-bit part with SSE2 — see [`Features::I686_SSE2`].
+    pub const I686_SSE2: Config = Config {
+        variant: Variant::I80486,
+        features: Features::I686_SSE2,
         ..Config::I8088
     };
 
