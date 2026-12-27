@@ -4495,7 +4495,7 @@ fn classify(world: &World, f: &Fields, next_eip: u64) -> Option<Plan> {
         // there, which raises `#UD` or executes them as the part says.
         Op::LAHF | Op::SAHF if long => return None,
         Op::PUSHF => Plan::Pushf,
-        Op::POPF => Plan::Popf,
+        Op::POPF if !long => Plan::Popf,
         Op::LAHF => Plan::Lahf,
         Op::SAHF => Plan::Sahf,
         Op::CBW => Plan::Cbw,

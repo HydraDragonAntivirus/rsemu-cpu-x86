@@ -1205,6 +1205,9 @@ pub(super) fn advance(
     // charged after the last path into `Exec` has to land there now. The
     // boundary cells are already in the shape `close_bus` asks for.
     host.sync();
+    if host.bus_locked == 0 {
+        host.exec.state.open_bus = host.slots[OPEN_BUS.0 as usize] as u8;
+    }
     let Host {
         slots,
         fault,
@@ -2371,7 +2374,7 @@ impl FastMem for Host<'_, '_> {
     fn slot_store_plan(&mut self) -> Option<rsemu_jit::SlotStorePlan> {
         Some(rsemu_jit::SlotStorePlan {
             base: self.slots.as_mut_ptr(),
-            len: OPEN_BUS.0 as usize,
+            len: SLOT_COUNT as usize,
         })
     }
 
@@ -2431,6 +2434,21 @@ impl FastMem for Host<'_, '_> {
 
     fn jump_keeps_plans(&self) -> bool {
         self.exec.position.is_none() && !self.exec.state.sys.paging()
+    }
+
+    fn fast_jump_plan(&mut self) -> Option<(*const u8, *mut u64)> {
+        if self.exec.position.is_none()
+            && !self.exec.state.sys.paging()
+            && !self.overflowed
+            && !self.entry_blocked_no_breaks()
+        {
+            Some((
+                (&raw const self.store_may_hit_code).cast::<u8>(),
+                &raw mut self.frame,
+            ))
+        } else {
+            None
+        }
     }
 
     /// The run's room, or zero while entry work is pending.
