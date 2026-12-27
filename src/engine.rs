@@ -1544,7 +1544,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
                 // the last retired instruction's last byte back through the
                 // frame of whichever block retired it.
                 if host.frame != self.at.frame {
-                    host.last_store_vpage = [u64::MAX; 8];
+                    host.last_store_vpage = u64::MAX;
                 }
                 host.frame = self.at.frame;
                 host.note_code_page(self.at.frame);
@@ -1715,12 +1715,10 @@ struct Host<'a, 'e> {
     /// cleared by every one the backend served. While it is set, a published
     /// [`OPEN_BUS`] is dropped: `Exec` has the newer byte, by construction.
     bus_locked: u64,
-    /// 8-entry direct-mapped cache of virtual pages whose `RamStore` dirty
-    /// bit, `DirtyPages` log, and non-SMC status were settled.
-    /// Indexed by `(addr >> 12) & 7`. `u64::MAX` means empty.
-    last_store_vpage: [u64; 8],
-    /// `st_tag` matching each entry of `last_store_vpage`.
-    last_store_tag: [u64; 8],
+    /// Unused placeholder kept for `FastMem::fast_store_plan` ABI; store
+    /// settling is tracked directly in `FastSet::SETTLED`.
+    last_store_vpage: u64,
+    last_store_tag: u64,
     /// Exact physical code pages entered in this run (up to 4) before falling
     /// back to `code_bloom` to avoid false positives like 256 KiB aliasing.
     code_pages: [u64; 4],
@@ -1767,8 +1765,8 @@ impl<'a, 'e> Host<'a, 'e> {
             // Nothing has run, so nothing has replaced what `Exec` already
             // holds.
             bus_locked: 1,
-            last_store_vpage: [u64::MAX; 8],
-            last_store_tag: [0; 8],
+            last_store_vpage: u64::MAX,
+            last_store_tag: 0,
             code_pages: [at.frame, u64::MAX, u64::MAX, u64::MAX],
             code_pages_n: 1,
             code_bloom: 0,
@@ -2427,7 +2425,7 @@ impl FastMem for Host<'_, '_> {
     fn jump_taken(&mut self, note: u64) {
         if self.frame != note {
             self.frame = note;
-            self.last_store_vpage = [u64::MAX; 8];
+            self.last_store_vpage = u64::MAX;
         }
         self.note_code_page(note);
     }
@@ -2509,8 +2507,8 @@ impl FastMem for Host<'_, '_> {
             Some((
                 u64::from(self.exec.variant().bus_clocks()),
                 &raw mut self.bus_locked,
-                self.last_store_vpage.as_mut_ptr(),
-                self.last_store_tag.as_mut_ptr(),
+                &raw mut self.last_store_vpage,
+                &raw mut self.last_store_tag,
             ))
         } else {
             None
@@ -2643,13 +2641,13 @@ impl FastMem for Host<'_, '_> {
             self.store_may_hit_code = true;
         }
         if page == self.frame {
-            self.last_store_vpage = [u64::MAX; 8];
+            self.last_store_vpage = u64::MAX;
             if let Some(shadow) = self.exec.state.tlb.shadow_mut() {
                 shadow.set_store_settled(addr, false);
             }
             self.hand_back();
         } else if code_hit {
-            self.last_store_vpage = [u64::MAX; 8];
+            self.last_store_vpage = u64::MAX;
             if let Some(shadow) = self.exec.state.tlb.shadow_mut() {
                 shadow.set_store_settled(addr, false);
             }
