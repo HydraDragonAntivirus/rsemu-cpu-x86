@@ -545,6 +545,8 @@ pub struct Stats {
 #[derive(Debug)]
 struct Boundary {
     unlifted: Unlifted,
+    /// The pcs a lift has not been tried for yet. See [`Cold`].
+    cold: Cold,
     /// Guest instructions retired inside a block, and taken by the
     /// interpreter. See [`Stats`].
     retired: u64,
@@ -583,6 +585,7 @@ impl Jit {
             disp,
             at: Boundary {
                 unlifted: Unlifted::new(),
+                cold: Cold::new(),
                 retired: 0,
                 interpreted: 0,
                 seen: None,
@@ -628,6 +631,7 @@ impl Jit {
     pub(super) fn flush(&mut self) {
         self.disp.cache_mut().flush();
         self.at.unlifted.clear();
+        self.at.cold.clear();
         // The world counter is *not* reset. It only ever has to separate two
         // worlds that could otherwise key alike, and a monotonic counter does
         // that whether or not the cache behind it was emptied; restarting it
@@ -637,6 +641,13 @@ impl Jit {
     }
 
     /// What this engine has been asked to do.
+    /// How many times a pc must be reached before a block there is lifted.
+    /// One lifts on the first execution — what a differential test wants when
+    /// it is the block path it has to exercise.
+    pub(super) fn set_cold_runs(&mut self, runs: u32) {
+        self.at.cold.runs = runs.max(1);
+    }
+
     pub(super) fn stats(&self) -> Stats {
         let s = self.disp.stats();
         Stats {
@@ -804,6 +815,88 @@ impl Unlifted {
 
     fn clear(&mut self) {
         self.slots.fill(Slot::default());
+    }
+
+    /// Drop the notes that lie on `page` (a byte address, page-aligned), and
+    /// only those.
+    ///
+    /// A linear page maps to slots `[((page >> 12) & 0xf) << 12, +4096)`,
+    /// because a slot is indexed by the low sixteen bits of the pc: the
+    /// offset within the page picks the slot and the page's low four bits pick
+    /// which of the sixteen blocks of slots it is. Every slot in that block is
+    /// a note from *some* page with the same low four bits, so the `pc` is
+    /// compared before it is dropped.
+    ///
+    /// This is what lets a note outlive a guest write somewhere else in the
+    /// image: an unpacker writes to its own pages constantly, and clearing
+    /// every note on every one of those writes is the same as having no memo
+    /// at all — which is what it was costing.
+    fn clear_page(&mut self, page: u64) {
+        let base = (((page >> 12) & 0xf) as usize) << 12;
+        for slot in &mut self.slots[base..base + 4096] {
+            if slot.live && slot.pc >> 12 == page >> 12 {
+                *slot = Slot::default();
+            }
+        }
+    }
+}
+
+/// How many times a pc must be reached before a block there is worth lifting.
+///
+/// Two. A block whose first run is the only one it ever gets — an unpacker's
+/// freshly written payload, one instruction of a decryptor's loop body — costs
+/// far more to lift into IR than to execute straight out of
+/// [`Exec::step`], which is what [`admit`] answers `Interpret` for. A block
+/// that is reached again is a loop, and a loop is worth everything the block
+/// cache does for it.
+pub(super) const COLD_RUNS: u32 = 2;
+
+/// A direct-mapped pc table, sized like a small L1 rather than like
+/// [`Unlifted`]: an entry lost to a collision only means that pc is
+/// interpreted again, which is what it was going to be anyway.
+const COLD_SLOTS: usize = 16_384;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ColdSlot {
+    pc: u64,
+    runs: u32,
+    live: bool,
+}
+
+/// The pcs a lift has not been tried for yet, with how often each was reached.
+#[derive(Debug)]
+struct Cold {
+    slots: Box<[ColdSlot]>,
+    /// How many visits a pc needs before it is lifted; [`COLD_RUNS`] unless a
+    /// caller asks for something else.
+    runs: u32,
+}
+
+impl Cold {
+    fn new() -> Cold {
+        Cold {
+            slots: vec![ColdSlot::default(); COLD_SLOTS].into_boxed_slice(),
+            runs: COLD_RUNS,
+        }
+    }
+
+    /// Count a visit to `pc` and answer whether it has now been reached often
+    /// enough to be worth lifting.
+    #[inline]
+    fn warm(&mut self, pc: u64) -> bool {
+        let slot = &mut self.slots[(pc as usize) & (COLD_SLOTS - 1)];
+        if !slot.live || slot.pc != pc {
+            slot.pc = pc;
+            slot.runs = 1;
+            slot.live = true;
+            return self.runs <= 1;
+        }
+        slot.runs = slot.runs.saturating_add(1);
+        slot.runs >= self.runs
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill(ColdSlot::default());
     }
 }
 
@@ -1005,6 +1098,15 @@ fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
     }
     let lines = exec.lines;
     if pins_pending(lines, st.regs.eflags & flags::IF != 0) {
+        return Admit::Interpret;
+    }
+    // A pc reached for the first time is executed by the interpreter rather
+    // than lifted: the lift, the IR and its copy are all work that a block
+    // that runs once never pays back, and a guest that decrypts its own code
+    // runs every one of its instructions once. Asked here rather than at the
+    // translation itself because this is the only place that sees the pc
+    // before the block is built.
+    if !at.cold.warm(pc) {
         return Admit::Interpret;
     }
 
@@ -1451,14 +1553,29 @@ fn drain(disp: &mut Dispatcher, bound: &mut Boundary, exec: &mut Exec<'_>) {
         disp.cache_mut().flush();
         hit += 1;
     }
+    // A page a translation came from has changed, so an answer in [`Unlifted`]
+    // on that page may have changed with it: an instruction that was outside
+    // the subset can have been overwritten by one that is not.
+    //
+    // Dropped page by page while the origin is flat: the list holds physical
+    // pages and a note is keyed by a linear pc, and those are the same address
+    // only without paging. Under paging every note goes, which is what the one
+    // `clear` here used to do on every write.
+    let flat = !exec.state.sys.paging();
+    let mut all = false;
     for &addr in &exec.wrote[..exec.wrote_n as usize] {
-        hit += disp.cache_mut().note_write(addr, 1);
+        let n = disp.cache_mut().note_write(addr, 1);
+        hit += n;
+        if n > 0 {
+            if flat {
+                bound.unlifted.clear_page(addr);
+            } else {
+                all = true;
+            }
+        }
     }
     exec.wrote_n = 0;
-    if hit > 0 {
-        // A page a translation came from has changed, so every answer in
-        // [`Unlifted`] may have changed with it: an instruction that was
-        // outside the subset can have been overwritten by one that is not.
+    if all {
         bound.unlifted.clear();
     }
 }

@@ -4988,6 +4988,9 @@ fn a_reset_pulsed_inside_a_run_is_taken_at_the_next_instruction() {
                 .with_features(Variant::I80486.features()),
         )
         .with_engine(engine);
+        // The block path is what this compares, so a pc is lifted on its first
+        // execution rather than after the cold warm-up.
+        cpu.set_cold_runs(1);
         cpu.attach_space(pc.cpu.space().expect("a memory space"));
         cpu.attach_io_space(pc.cpu.io_space().expect("an I/O space"));
         let pc = Pc {

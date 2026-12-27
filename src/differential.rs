@@ -1932,9 +1932,9 @@ fn dispatcher(compiled: bool) -> Dispatcher {
         )
     ))]
     if compiled {
-        return disp.with_backend(
-            rsemu_jit::host::Engine::new().expect("the kernel gave a W^X code buffer"),
-        );
+        return disp
+            .eager()
+            .with_backend(rsemu_jit::host::Engine::new().expect("the kernel gave a W^X code buffer"));
     }
     let _ = compiled;
     disp

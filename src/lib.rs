@@ -3032,6 +3032,10 @@ struct Session {
     /// makes one interchangeable between engines and with `accel::state`.
     #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
     jit: Option<Box<engine::Jit>>,
+    /// How many times a pc is reached before a block there is lifted. See
+    /// [`X86::set_cold_runs`]; read when the translation state is first built.
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    cold_runs: u32,
     /// What the host has armed: the exit mask, the system-call vectors and
     /// the execution breakpoints (`core::exec`, [`ExitingCore`]).
     ///
@@ -3132,6 +3136,8 @@ impl X86 {
                     position: None,
                     #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
                     jit: None,
+                    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+                    cold_runs: engine::COLD_RUNS,
                     host: HostExits::default(),
                     observe: None,
                     access_stop: None,
@@ -3386,6 +3392,22 @@ impl X86 {
     #[must_use]
     pub fn jit_stats(&self) -> Option<JitStats> {
         self.session.lock().jit.as_ref().map(|jit| jit.stats())
+    }
+
+    /// How many times a pc must be reached before a block there is lifted.
+    ///
+    /// One is the old behaviour — lift on first sight — which is what a test
+    /// exercising the block path asks for. A block that runs once is cheaper
+    /// to execute straight out of the interpreter, which is why the default is
+    /// not one.
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "cpu-x86-lift", feature = "jit"))))]
+    pub fn set_cold_runs(&self, runs: u32) {
+        let mut session = self.session.lock();
+        session.cold_runs = runs.max(1);
+        if let Some(jit) = session.jit.as_mut() {
+            jit.set_cold_runs(runs);
+        }
     }
 
     /// The same core under the other class name.
@@ -4105,6 +4127,8 @@ impl X86 {
             position,
             #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
             jit,
+            #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+            cold_runs: _,
             host,
             observe,
             access_stop: _,
@@ -4197,7 +4221,9 @@ impl X86 {
             let mut session = self.session.lock();
             session.state.reset_pending |= reset;
             if session.jit.is_none() {
-                session.jit = Some(Box::new(engine::Jit::new(self.engine == Engine::JitHost)));
+                let mut jit = Box::new(engine::Jit::new(self.engine == Engine::JitHost));
+                jit.set_cold_runs(session.cold_runs);
+                session.jit = Some(jit);
             }
             // The compiled fast path's shadow, attached to this core's *own*
             // translation buffer so the two evict together
@@ -4220,6 +4246,7 @@ impl X86 {
                 host,
                 observe,
                 access_stop: _,
+                cold_runs: _,
             } = &mut *session;
             let Some(memory) = memory.clone() else {
                 return (0, None, remaining);

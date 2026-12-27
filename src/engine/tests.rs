@@ -6,7 +6,11 @@ use rsemu_core::space::{RamStore, Region};
 
 /// A core on `space`, in the world `case` describes, running on `engine`.
 fn core(case: &Case, space: Arc<AddressSpace>, engine: Engine) -> X86 {
-    differential::oracle(case, space).with_engine(engine)
+    let cpu = differential::oracle(case, space).with_engine(engine);
+    // Every test here compares the block path against the interpreter, so a
+    // pc is lifted on its first execution rather than after the cold warm-up.
+    cpu.set_cold_runs(1);
+    cpu
 }
 
 /// The byte the open bus is holding — architectural state that is in the
@@ -417,6 +421,9 @@ fn agree_poking(
     let (space_b, ram_b) = differential::machine(case);
     let interp = core(case, space_a, Engine::Interp);
     let jit = core(case, space_b, engine);
+    // The block path is what this compares, so a pc is lifted on its first
+    // execution rather than after the cold warm-up.
+    jit.set_cold_runs(1);
     for n in 0..quanta {
         poke(&interp, n);
         poke(&jit, n);
