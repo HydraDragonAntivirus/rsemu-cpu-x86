@@ -610,6 +610,15 @@ pub enum Variant {
     /// This is the variant firmware wants: SeaBIOS executes `CPUID`, which a
     /// 386 answers with an invalid-opcode exception.
     I80486,
+    /// A 32-bit part of the Pentium generation: everything the 486 has, plus
+    /// separate instruction and data translation buffers, `CMPXCHG8B`, `CMOV`
+    /// and (in [`Features::I686_SSE2`], its preset) MMX and SSE2.
+    ///
+    /// The generation that made paging liftable: a 386/486 has one unified
+    /// translation buffer, so a data operand can evict the code page's own
+    /// entry between two fetches and the tick accounting would drift — see
+    /// [`Variant::buffers`]. A Pentium splits them, and `World::of` takes it.
+    I686,
     /// A generic x86-64 part: everything the 486 has, plus `CR4`, the
     /// model-specific registers, physical address extension, four-level
     /// paging, and long mode with its `REX` prefix and sixteen 64-bit
@@ -1264,7 +1273,7 @@ impl Variant {
         match self {
             Variant::I8086 => 6,
             Variant::I8088 => 4,
-            Variant::I80386 | Variant::I80486 | Variant::X86_64 => 16,
+            Variant::I80386 | Variant::I80486 | Variant::I686 | Variant::X86_64 => 16,
         }
     }
 
@@ -1274,7 +1283,7 @@ impl Variant {
         match self {
             Variant::I8086 => 2,
             Variant::I8088 => 1,
-            Variant::I80386 | Variant::I80486 => 4,
+            Variant::I80386 | Variant::I80486 | Variant::I686 => 4,
             // A 64-bit part moves eight bytes a cycle.
             Variant::X86_64 => 8,
         }
@@ -1287,7 +1296,7 @@ impl Variant {
     pub const fn bus_clocks(self) -> u32 {
         match self {
             Variant::I8086 | Variant::I8088 => 4,
-            Variant::I80386 | Variant::I80486 | Variant::X86_64 => 2,
+            Variant::I80386 | Variant::I80486 | Variant::I686 | Variant::X86_64 => 2,
         }
     }
 
@@ -1296,14 +1305,14 @@ impl Variant {
     pub const fn map(self) -> isa::Gen {
         match self {
             Variant::I8086 | Variant::I8088 => isa::Gen::I8086,
-            Variant::I80386 | Variant::I80486 | Variant::X86_64 => isa::Gen::I386,
+            Variant::I80386 | Variant::I80486 | Variant::I686 | Variant::X86_64 => isa::Gen::I386,
         }
     }
 
     /// Whether this part has 32-bit registers, protected mode and paging.
     #[must_use]
     pub const fn is_32bit(self) -> bool {
-        matches!(self, Variant::I80386 | Variant::I80486 | Variant::X86_64)
+        matches!(self, Variant::I80386 | Variant::I80486 | Variant::I686 | Variant::X86_64)
     }
 
     /// Whether `DAA` and `DAS` move their high-digit threshold with `AF` —
@@ -1342,7 +1351,7 @@ impl Variant {
             Variant::I8086 | Variant::I8088 | Variant::I80386 | Variant::I80486 => {
                 paging::Buffers::Unified
             }
-            Variant::X86_64 => paging::Buffers::Split,
+            Variant::I686 | Variant::X86_64 => paging::Buffers::Split,
         }
     }
 
@@ -1358,6 +1367,7 @@ impl Variant {
         match self {
             Variant::I8086 | Variant::I8088 | Variant::I80386 => Features::NONE,
             Variant::I80486 => Features::I80486,
+            Variant::I686 => Features::I686_SSE2,
             Variant::X86_64 => Features::X86_64,
         }
     }
@@ -1372,7 +1382,7 @@ impl Variant {
         match self {
             Variant::I8086 | Variant::I8088 => flags::DEFINED,
             Variant::I80386 => flags::DEFINED_386,
-            Variant::I80486 | Variant::X86_64 => flags::DEFINED_486,
+            Variant::I80486 | Variant::I686 | Variant::X86_64 => flags::DEFINED_486,
         }
     }
 
@@ -1381,7 +1391,7 @@ impl Variant {
     pub const fn flag_fixed(self) -> u32 {
         match self {
             Variant::I8086 | Variant::I8088 => flags::RESERVED_SET,
-            Variant::I80386 | Variant::I80486 | Variant::X86_64 => flags::ALWAYS_SET,
+            Variant::I80386 | Variant::I80486 | Variant::I686 | Variant::X86_64 => flags::ALWAYS_SET,
         }
     }
 
@@ -1398,6 +1408,10 @@ impl Variant {
             Variant::I80386 => 0x0000_0308,
             // Family 4, model 8 — a 486DX with CPUID.
             Variant::I80486 => 0x0000_0480,
+            // Family 6, model 15, stepping 1 — a Pentium 4's signature, which
+            // is what software old enough to read `EDX` expects of one with
+            // SSE2.
+            Variant::I686 => 0x0000_06f1,
             // Family 6, model 15, stepping 1 — what software that predates
             // `CPUID` reads out of `EDX`, and what leaf 1 reports below.
             Variant::X86_64 => 0x0000_06f1,
@@ -1412,6 +1426,7 @@ impl Variant {
             Variant::I8088 => "8088",
             Variant::I80386 => "80386",
             Variant::I80486 => "80486",
+            Variant::I686 => "i686",
             Variant::X86_64 => "x86-64",
         }
     }
@@ -1427,6 +1442,7 @@ impl Variant {
             "8088" => Some(Variant::I8088),
             "80386" | "386" | "i386" => Some(Variant::I80386),
             "80486" | "486" | "i486" => Some(Variant::I80486),
+            "i686" | "686" | "pentium" | "pentium4" => Some(Variant::I686),
             "x86-64" | "x86_64" | "amd64" | "x64" => Some(Variant::X86_64),
             _ => None,
         }
@@ -1516,7 +1532,7 @@ impl Config {
 
     /// A 32-bit part with SSE2 — see [`Features::I686_SSE2`].
     pub const I686_SSE2: Config = Config {
-        variant: Variant::I80486,
+        variant: Variant::I686,
         features: Features::I686_SSE2,
         ..Config::I8088
     };

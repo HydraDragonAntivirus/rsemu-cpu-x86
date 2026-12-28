@@ -1080,6 +1080,7 @@ impl World {
     /// from the core's own registers is the point: the only way to claim a
     /// world wrongly is to write one out by hand.
     #[must_use]
+
     pub fn of(
         regs: &Regs,
         sys: &Sys,
@@ -1412,6 +1413,7 @@ pub fn key(world: &World, shape: Shape, smc: Smc, flags: Flags) -> u64 {
     let variant = match world.variant {
         Variant::I80486 => 1u64,
         Variant::X86_64 => 2u64,
+        Variant::I686 => 3u64,
         _ => 0u64,
     };
     shape.key_bits()

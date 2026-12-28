@@ -1081,6 +1081,8 @@ fn pins_pending(lines: &Lines, iflag: bool) -> bool {
 /// It is the same window with the same reachability — the walk still has to
 /// read a device — and closing it needs something this file does not have: a
 /// way to ask `Exec` for one step with the pin check already discharged.
+
+
 fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
     // Everything `Exec::step` decides before it decodes, asked without taking
     // any of them: each is the interpreter's to take, and a block run first
@@ -1756,8 +1758,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         // so an entry written here would outlive the retopology that granted
         // `Perms::EXEC` and pin the address to the interpreter for good.
         if lifted.insns == 0 && !refused {
-            self.bound.unlifted.note(pc, self.at.key);
-        }
+            self.bound.unlifted.note(pc, self.at.key);        }
         Ok(Translation {
             page: lifted.page,
             insns: lifted.insns,
