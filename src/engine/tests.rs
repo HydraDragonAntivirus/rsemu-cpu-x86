@@ -1386,3 +1386,93 @@ fn a_non_canonical_program_counter_is_the_interpreters_general_protection() {
         "the fixture never faulted, so it tested nothing"
     );
 }
+
+#[test]
+fn wx_stops_on_jump_to_written_page_within_same_quantum() {
+    let target = (differential::BASE + 0x1000) as u32;
+    let mut code = Vec::new();
+    // DS.base = BASE in 32-bit differential cases, so write at offset 0x1000
+    // (physical BASE + 0x1000) and jump to linear BASE + 0x1000.
+    // mov ebx, 0x1000
+    code.push(0xbb);
+    code.extend_from_slice(&0x1000u32.to_le_bytes());
+    // mov dword ptr [ebx], 0x90909090
+    code.extend_from_slice(&[0xc7, 0x03, 0x90, 0x90, 0x90, 0x90]);
+    // mov eax, target
+    code.push(0xb8);
+    code.extend_from_slice(&target.to_le_bytes());
+    // jmp eax
+    code.extend_from_slice(&[0xff, 0xe0]);
+
+    let case = Case::new(code);
+    let (space, _ram) = differential::machine(&case);
+    let cpu = core(&case, space, Engine::JitHost);
+    cpu.set_cold_runs(1);
+    cpu.set_wx_stop(true);
+    cpu.clear_wx_pages();
+    cpu.run_to_exit_ticks(200_000);
+    assert_eq!(
+        cpu.take_wx_hit(),
+        Some(target as u64),
+        "rip={:#x} halted={} stats={:?}",
+        cpu.regs().rip,
+        cpu.is_halted(),
+        cpu.jit_stats()
+    );
+    assert_eq!(cpu.regs().rip, target as u64);
+}
+
+#[test]
+fn wx_catches_cold_one_shot_written_page() {
+    let target = (differential::BASE + 0x1000) as u32;
+    let mut code = Vec::new();
+    code.push(0xbb);
+    code.extend_from_slice(&0x1000u32.to_le_bytes());
+    code.extend_from_slice(&[0xc7, 0x03, 0x90, 0x90, 0x90, 0x90]);
+    code.push(0xb8);
+    code.extend_from_slice(&target.to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xe0]);
+
+    let case = Case::new(code);
+    let (space, _ram) = differential::machine(&case);
+    let cpu = core(&case, space, Engine::JitHost);
+    cpu.set_cold_runs(2);
+    cpu.set_wx_stop(true);
+    cpu.clear_wx_pages();
+    cpu.run_to_exit_ticks(200_000);
+    assert_eq!(
+        cpu.take_wx_hit(),
+        Some(target as u64),
+        "rip={:#x} halted={} stats={:?}",
+        cpu.regs().rip,
+        cpu.is_halted(),
+        cpu.jit_stats()
+    );
+    assert_eq!(cpu.regs().rip, target as u64);
+}
+
+#[test]
+fn wx_clear_resets_written_pages() {
+    let target = (differential::BASE + 0x1000) as u32;
+    let mut code = Vec::new();
+    code.push(0xbb);
+    code.extend_from_slice(&0x1000u32.to_le_bytes());
+    code.extend_from_slice(&[0xc7, 0x03, 0x90, 0x90, 0x90, 0x90]);
+    code.push(0xb8);
+    code.extend_from_slice(&target.to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xe0]);
+
+    let case = Case::new(code);
+    let (space, _ram) = differential::machine(&case);
+    let cpu = core(&case, space, Engine::JitHost);
+    cpu.set_cold_runs(1);
+    cpu.set_wx_stop(true);
+    cpu.clear_wx_pages();
+    cpu.run_to_exit_ticks(200_000);
+    assert_eq!(cpu.take_wx_hit(), Some(target as u64));
+
+    // After clearing written pages, resuming at target must not trigger W^X.
+    cpu.clear_wx_pages();
+    cpu.run_to_exit_ticks(50);
+    assert_eq!(cpu.take_wx_hit(), None);
+}

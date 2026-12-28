@@ -3084,6 +3084,9 @@ struct Session {
     /// [`X86::set_cold_runs`]; read when the translation state is first built.
     #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
     cold_runs: u32,
+    /// Whether the JIT engine stops on the first execution of a written page.
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    wx_stop: bool,
     /// What the host has armed: the exit mask, the system-call vectors and
     /// the execution breakpoints (`core::exec`, [`ExitingCore`]).
     ///
@@ -3186,6 +3189,8 @@ impl X86 {
                     jit: None,
                     #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
                     cold_runs: engine::COLD_RUNS,
+                    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+                    wx_stop: false,
                     host: HostExits::default(),
                     observe: None,
                     access_stop: None,
@@ -3456,6 +3461,36 @@ impl X86 {
         if let Some(jit) = session.jit.as_mut() {
             jit.set_cold_runs(runs);
         }
+    }
+
+    /// Enable or disable stopping the JIT engine on the first execution of a
+    /// guest page written since [`X86::clear_wx_pages`].
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "cpu-x86-lift", feature = "jit"))))]
+    pub fn set_wx_stop(&self, enabled: bool) {
+        let mut session = self.session.lock();
+        session.wx_stop = enabled;
+        if let Some(jit) = session.jit.as_mut() {
+            jit.set_wx_stop(enabled);
+        }
+    }
+
+    /// Clear the JIT engine's recorded written pages and any pending W^X hit.
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "cpu-x86-lift", feature = "jit"))))]
+    pub fn clear_wx_pages(&self) {
+        let mut session = self.session.lock();
+        if let Some(jit) = session.jit.as_mut() {
+            jit.clear_wx_pages();
+        }
+    }
+
+    /// Return and clear the first guest PC caught executing a written page.
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "cpu-x86-lift", feature = "jit"))))]
+    pub fn take_wx_hit(&self) -> Option<u64> {
+        let mut session = self.session.lock();
+        session.jit.as_mut().and_then(|jit| jit.take_wx_hit())
     }
 
     /// The same core under the other class name.
@@ -4177,6 +4212,8 @@ impl X86 {
             jit,
             #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
             cold_runs: _,
+            #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+            wx_stop: _,
             host,
             observe,
             access_stop: _,
@@ -4271,6 +4308,7 @@ impl X86 {
             if session.jit.is_none() {
                 let mut jit = Box::new(engine::Jit::new(self.engine == Engine::JitHost));
                 jit.set_cold_runs(session.cold_runs);
+                jit.set_wx_stop(session.wx_stop);
                 session.jit = Some(jit);
             }
             // The compiled fast path's shadow, attached to this core's *own*
@@ -4295,6 +4333,7 @@ impl X86 {
                 observe,
                 access_stop: _,
                 cold_runs: _,
+                wx_stop: _,
             } = &mut *session;
             let Some(memory) = memory.clone() else {
                 return (0, None, remaining);

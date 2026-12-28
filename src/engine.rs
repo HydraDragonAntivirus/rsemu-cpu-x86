@@ -549,6 +549,9 @@ struct Boundary {
     unlifted: Unlifted,
     /// The pcs a lift has not been tried for yet. See [`Cold`].
     cold: Cold,
+    /// Guest physical pages written during the run, for fast block-boundary
+    /// W^X detection. Disabled by default.
+    wx: WxPages,
     /// Guest instructions retired inside a block, and taken by the
     /// interpreter. See [`Stats`].
     retired: u64,
@@ -557,6 +560,84 @@ struct Boundary {
     /// and the counter that names it. See the module docs.
     seen: Option<World>,
     generation: u64,
+}
+
+/// Sticky set of guest physical pages (4 KiB-aligned) written since the last
+/// [`WxPages::clear`]. Used to detect write-execute transitions at block
+/// boundaries without a per-store hook or page fault.
+#[derive(Debug)]
+struct WxPages {
+    /// When `true`, guest stores record their physical page here.
+    enabled: bool,
+    /// When `true`, entering a previously written page records [`WxPages::hit`]
+    /// and halts the run before executing that instruction.
+    stop: bool,
+    /// First guest PC observed executing on a written page.
+    hit: Option<u64>,
+    /// Set if `Exec::wrote` overflowed while tracking was enabled.
+    overflow: bool,
+    /// 4096-bit bloom filter indexed by `(page >> 12) & 4095`.
+    filter: [u64; 64],
+    /// Exact set of written 4 KiB-aligned physical page addresses.
+    pages: alloc::collections::BTreeSet<u64>,
+}
+
+impl Default for WxPages {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stop: false,
+            hit: None,
+            overflow: false,
+            filter: [0; 64],
+            pages: alloc::collections::BTreeSet::new(),
+        }
+    }
+}
+
+impl WxPages {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn insert(&mut self, page: u64) {
+        if !self.enabled {
+            return;
+        }
+        let page = page & !PAGE_MASK;
+        let bit = ((page >> 12) as usize) & 4095;
+        self.filter[bit >> 6] |= 1u64 << (bit & 63);
+        self.pages.insert(page);
+    }
+
+    #[inline]
+    fn contains(&self, page: u64) -> bool {
+        if !self.enabled || (self.pages.is_empty() && !self.overflow) {
+            return false;
+        }
+        if self.overflow {
+            return true;
+        }
+        let page = page & !PAGE_MASK;
+        let bit = ((page >> 12) as usize) & 4095;
+        if self.filter[bit >> 6] & (1u64 << (bit & 63)) == 0 {
+            return false;
+        }
+        self.pages.contains(&page)
+    }
+
+    #[inline]
+    fn watching(&self) -> bool {
+        self.enabled && self.stop && self.hit.is_none()
+    }
+
+    fn clear(&mut self) {
+        self.filter = [0; 64];
+        self.pages.clear();
+        self.hit = None;
+        self.overflow = false;
+    }
 }
 
 impl Jit {
@@ -589,6 +670,7 @@ impl Jit {
             at: Boundary {
                 unlifted: Unlifted::new(),
                 cold: Cold::new(),
+                wx: WxPages::new(),
                 retired: 0,
                 interpreted: 0,
                 seen: None,
@@ -655,6 +737,25 @@ impl Jit {
     /// it is the block path it has to exercise.
     pub(super) fn set_cold_runs(&mut self, runs: u32) {
         self.at.cold.runs = runs.max(1);
+    }
+
+    /// Enable or disable stopping on the first execution of a written page.
+    pub(super) fn set_wx_stop(&mut self, enabled: bool) {
+        self.at.wx.enabled = enabled;
+        self.at.wx.stop = enabled;
+        if !enabled {
+            self.at.wx.hit = None;
+        }
+    }
+
+    /// Clear the recorded written pages and any pending W^X hit.
+    pub(super) fn clear_wx_pages(&mut self) {
+        self.at.wx.clear();
+    }
+
+    /// Return and clear the first guest PC caught executing a written page.
+    pub(super) fn take_wx_hit(&mut self) -> Option<u64> {
+        self.at.wx.hit.take()
     }
 
     pub(super) fn stats(&self) -> Stats {
@@ -967,6 +1068,8 @@ enum Admit {
     Ready(Box<Admitted>),
     /// It may not, and the reason is one the interpreter answers.
     Interpret,
+    /// `pc` lies on a page written since tracking began; stop before executing.
+    WxHit,
 }
 
 /// The **pins** `Exec::step` decides on before it decodes, asked without
@@ -1083,7 +1186,7 @@ fn pins_pending(lines: &Lines, iflag: bool) -> bool {
 /// way to ask `Exec` for one step with the pin check already discharged.
 
 
-fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
+fn admit(at: &mut Boundary, wx: &mut WxPages, exec: &mut Exec<'_>, pc: u64) -> Admit {
     // Everything `Exec::step` decides before it decodes, asked without taking
     // any of them: each is the interpreter's to take, and a block run first
     // would take it up to `MAX_INSNS` instructions late.
@@ -1111,6 +1214,13 @@ fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
     if pins_pending(lines, st.regs.eflags & flags::IF != 0) {
         return Admit::Interpret;
     }
+    let paged = st.sys.paging();
+    // Flat-mode W^X check before the cold gate so a one-shot unpacked payload
+    // is caught before the interpreter executes its first instruction.
+    if !paged && wx.watching() && wx.contains(pc & !PAGE_MASK) {
+        wx.hit.get_or_insert(pc);
+        return Admit::WxHit;
+    }
     // A pc reached for the first time is executed by the interpreter rather
     // than lifted: the lift, the IR and its copy are all work that a block
     // that runs once never pays back, and a guest that decrypts its own code
@@ -1121,7 +1231,6 @@ fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
         return Admit::Interpret;
     }
 
-    let paged = st.sys.paging();
     let origin = if paged {
         // A placeholder the entry translation replaces below. `World::of`
         // refuses an origin that disagrees with `CR0.PG`, which is what makes
@@ -1185,6 +1294,11 @@ fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
     } else {
         linear & !PAGE_MASK
     };
+
+    if paged && wx.watching() && wx.contains(frame) {
+        wx.hit.get_or_insert(pc);
+        return Admit::WxHit;
+    }
 
     let key = lift::key(&world, SHAPE, SMC, FLAGS);
     // Known unliftable: the interpreter takes this instruction, and reaching
@@ -1271,9 +1385,17 @@ pub(super) fn advance(
     // guest is "not a block at all" and reaching the interpreter for one
     // should not cost a frontend, a host and a dispatcher round trip. The
     // dispatcher's first `enter` is then a no-op; see `Lifter::admitted`.
-    let admitted = match admit(bound, &mut exec, pc) {
+    let mut wx = std::mem::take(&mut bound.wx);
+    let admitted = match admit(bound, &mut wx, &mut exec, pc) {
         Admit::Ready(at) => *at,
-        Admit::Interpret => return interpret(disp, bound, exec),
+        Admit::Interpret => {
+            bound.wx = wx;
+            return interpret(disp, bound, exec);
+        }
+        Admit::WxHit => {
+            bound.wx = wx;
+            return (0, None, exec.room);
+        }
     };
     // A block is about to start an instruction, and `admit` has just said it
     // is not on a breakpoint — so a resume-through record is used up, exactly
@@ -1299,7 +1421,7 @@ pub(super) fn advance(
     };
     // `admit`'s walk may already have moved the end of the budget in.
     let room = exec.room;
-    let mut host = Host::new(&mut exec, pc, &admitted, room);
+    let mut host = Host::new(&mut exec, pc, &admitted, room, wx);
     if admitted.leave {
         // The entry translation walked, and the walk brought a pin up. One
         // instruction retires and the run hands the boundary back, which is
@@ -1314,8 +1436,10 @@ pub(super) fn advance(
         // the in-block guard under paging, and `admit` chooses neither.
         // Degrade rather than fail the machine (`ROADMAP.md` section 9).
         Err(_) => {
+            let wx = std::mem::take(&mut host.wx);
             drop(host);
             drop(front);
+            bound.wx = wx;
             return interpret(disp, bound, exec);
         }
     };
@@ -1338,6 +1462,7 @@ pub(super) fn advance(
         frame,
         world,
         overflowed,
+        wx,
         ..
     } = host;
     let end = (end_ok != 0).then_some(end);
@@ -1347,6 +1472,7 @@ pub(super) fn advance(
     let Lifter {
         rejected, bound, ..
     } = front;
+    bound.wx = wx;
     debug_assert!(
         rejected.is_none(),
         "the x86 frontend emitted a block the verifier rejects: {rejected:?}"
@@ -1441,6 +1567,9 @@ pub(super) fn advance(
             // emptied between the block and the instruction exactly as
             // [`drain`] documents it being emptied after every one.
             drain(disp, bound, &mut exec);
+            if bound.wx.hit.is_some() {
+                return (0, None, exec.room);
+            }
             // `Exec::used` rather than `Exec::step`'s answer: a halted or
             // shut-down core answers zero there, and this call has a whole
             // chain of charges behind it that `X86::run_budget` must be told
@@ -1567,6 +1696,9 @@ fn drain(disp: &mut Dispatcher, bound: &mut Boundary, exec: &mut Exec<'_>) {
         // every interpreted instruction. A full flush is the cheap sound
         // answer if it ever stops being unreachable.
         disp.cache_mut().flush();
+        if bound.wx.enabled {
+            bound.wx.overflow = true;
+        }
         hit += 1;
     }
     // A page a translation came from has changed, so an answer in [`Unlifted`]
@@ -1580,6 +1712,9 @@ fn drain(disp: &mut Dispatcher, bound: &mut Boundary, exec: &mut Exec<'_>) {
     let flat = !exec.state.sys.paging();
     let mut all = false;
     for &addr in &exec.wrote[..exec.wrote_n as usize] {
+        if bound.wx.enabled {
+            bound.wx.insert(addr);
+        }
         let n = disp.cache_mut().note_write(addr, 1);
         hit += n;
         if n > 0 {
@@ -1660,7 +1795,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         // a value that becomes a register is masked to the operand's width and
         // a 32-bit world has no 64-bit operand — so re-reading the file here
         // asks the same question of the same answer.
-        match admit(self.bound, host.exec, pc) {
+        match admit(self.bound, &mut host.wx, host.exec, pc) {
             Admit::Ready(at) => {
                 self.at = *at;
                 // Its walk may have moved the end of the budget in, as the
@@ -1685,7 +1820,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
                 host.topology = host.exec.mem.generation();
                 Ok(Entry::Ready)
             }
-            Admit::Interpret => Ok(Entry::Leave),
+            Admit::Interpret | Admit::WxHit => Ok(Entry::Leave),
         }
     }
 
@@ -1860,10 +1995,19 @@ struct Host<'a, 'e> {
     /// Set when any store touches a page in `code_pages` (or `code_bloom` on
     /// overflow) since the last `drain_dirty`.
     store_may_hit_code: bool,
+    /// Sticky written-page tracker moved in from [`Boundary::wx`] for the
+    /// duration of `disp.run`.
+    wx: WxPages,
 }
 
 impl<'a, 'e> Host<'a, 'e> {
-    fn new(exec: &'a mut Exec<'e>, pc: u64, at: &Admitted, allowance: u64) -> Host<'a, 'e> {
+    fn new(
+        exec: &'a mut Exec<'e>,
+        pc: u64,
+        at: &Admitted,
+        allowance: u64,
+        wx: WxPages,
+    ) -> Host<'a, 'e> {
         let mut slots = [0u64; SLOT_COUNT as usize];
         for n in 0..16u8 {
             slots[r_slot(n).0 as usize] = exec.state.regs.qword(n);
@@ -1905,6 +2049,7 @@ impl<'a, 'e> Host<'a, 'e> {
             code_pages_n: 1,
             code_bloom: 0,
             store_may_hit_code: false,
+            wx,
         }
     }
 
@@ -2147,6 +2292,9 @@ impl<'a, 'e> Host<'a, 'e> {
             // records, which is what makes the comparison below one `==`.
             let page = self.exec.wrote[i];
             self.dirty.note(page, 1);
+            if self.wx.enabled {
+                self.wx.insert(page);
+            }
             if self.may_hit_code(page) {
                 self.store_may_hit_code = true;
             }
@@ -2543,7 +2691,7 @@ impl FastMem for Host<'_, '_> {
     }
 
     #[inline]
-    fn jump_key(&mut self, _pc: u64) -> Option<u64> {
+    fn jump_key(&mut self, pc: u64) -> Option<u64> {
         // Breakpoints cannot change during a single `run_chained`, and every
         // entry in the jump table was already passed through `admit` (which
         // checks `breaks_at`).
@@ -2553,6 +2701,7 @@ impl FastMem for Host<'_, '_> {
             || self.store_may_hit_code
             || self.used >= self.limit
             || self.exec.mem.generation() != self.topology
+            || (self.wx.watching() && self.wx.contains(pc & !PAGE_MASK))
             || self.entry_blocked_no_breaks()
         {
             return None;
@@ -2586,6 +2735,7 @@ impl FastMem for Host<'_, '_> {
         if self.exec.position.is_none()
             && !self.exec.state.sys.paging()
             && !self.overflowed
+            && !self.wx.watching()
             && !self.entry_blocked_no_breaks()
         {
             Some((
@@ -2784,6 +2934,9 @@ impl FastMem for Host<'_, '_> {
         self.exec.mem.monitor().note_store(phys, bytes);
         let page = phys & !PAGE_MASK;
         self.dirty.note(page, 1);
+        if self.wx.enabled {
+            self.wx.insert(page);
+        }
         let code_hit = self.may_hit_code(page);
         if code_hit {
             self.store_may_hit_code = true;
